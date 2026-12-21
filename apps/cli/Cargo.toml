@@ -3,7 +3,7 @@ name = "chime-cli"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "CLI for Chime IME: dictionary compiler, Colab corpus synthesizer, .imepack manager, and benchmark"
 
 [[bin]]

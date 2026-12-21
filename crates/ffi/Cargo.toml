@@ -3,7 +3,7 @@ name = "chime-ffi"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Narrow 8-function C-ABI bridge exposing ChimeEngine to Swift 6 InputMethodKit"
 
 [lib]

@@ -3,7 +3,7 @@ name = "chime-core"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Session state machine, smart punctuation, paging, neural async coordinator, and .imepack manager"
 
 [lints]

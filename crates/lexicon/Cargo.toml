@@ -3,7 +3,7 @@ name = "chime-lexicon"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Zero-copy mmap .imedict lexicon, base corpus builder, third-party importers, and SQLite WAL user store"
 
 [lints]

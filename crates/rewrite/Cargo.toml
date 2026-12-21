@@ -3,7 +3,7 @@ name = "chime-rewrite"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "100% offline MLX Metal Qwen3 Instruct selected-text voice rewrite engine and isolated worker protocol for Chime"
 
 [lints]

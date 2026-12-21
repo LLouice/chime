@@ -3,7 +3,7 @@ name = "chime-voice"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "100% offline MLX Metal Qwen3-ASR voice dictation engine and isolated worker protocol for Chime"
 
 [lints]

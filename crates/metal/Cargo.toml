@@ -3,7 +3,7 @@ name = "chime-metal"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Zero-MLX native Apple Metal 3.1 AOT inference runtime for Chime Qwen3 BI-12L (clade:RFC-66)"
 
 [dependencies]

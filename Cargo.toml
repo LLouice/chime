@@ -7,8 +7,7 @@ resolver = "3"
 version = "0.43.0"
 authors = ["Tian Chen <tyr.chen@gmail.com>"]
 edition = "2024"
-license = "MIT OR Apache-2.0"
-
+license-file = "LICENSE"
 [workspace.lints.rust]
 rust_2024_compatibility = { level = "warn", priority = -1 }
 missing_docs = "warn"
