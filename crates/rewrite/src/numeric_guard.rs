@@ -119,57 +119,10 @@ fn touches_external_numeric_boundary(
 }
 
 /// Fast `< 0.01 ms` read-only gate for `should_skip_pass2_high_confidence` (`clade:RFC-112`):
-/// returns `true` when `draft` contains a spoken Chinese numeral pattern that warrants sending the
-/// utterance to Pass 2 (`Rewrite-LoRA`) for semantic Arabic-vs-Hanzi arbitration instead of
-/// short-circuiting Pass 2.
+/// delegates to the unified `IntSpan`-backed exclusion gate in [`crate::numeric_itn`].
 #[must_use]
 pub fn contains_candidate_spoken_chinese_number(draft: &str) -> bool {
-    let chars: Vec<char> = draft.chars().collect();
-    let n = chars.len();
-    for i in 0..n {
-        let ch = chars[i];
-        // 1. Multi-digit ordinal `第 + >=2 numeral chars` (`第三十七个`, `第十二章`).
-        if ch == '第'
-            && i + 2 < n
-            && is_zh_numeral_char(chars[i + 1])
-            && is_zh_numeral_char(chars[i + 2])
-        {
-            return true;
-        }
-        // 2. Spoken percentage `百分之 + numeral`.
-        if ch == '百'
-            && i + 3 < n
-            && chars[i + 1] == '分'
-            && chars[i + 2] == '之'
-            && is_zh_numeral_char(chars[i + 3])
-        {
-            return true;
-        }
-        if !is_zh_numeral_char(ch) {
-            continue;
-        }
-        // 3. Any contiguous run of >= 2 Chinese numeral characters (`三十七`, `四零二`, `二零二六`,
-        //    `一百二十`, `三万五`, `一三八...`).
-        if i + 1 < n && is_zh_numeral_char(chars[i + 1]) {
-            return true;
-        }
-        // 4. Decimal or clock minutes `digit + 点 + digit/十` (`零点五`, `三点一四`, `八点十五`).
-        if i + 2 < n
-            && chars[i + 1] == '点'
-            && (zh_digit_value(chars[i + 2]).is_some() || chars[i + 2] == '十')
-        {
-            return true;
-        }
-        // 5. Full month-day date (`三月八号`, `五月一日`).
-        if i + 3 < n
-            && chars[i + 1] == '月'
-            && is_zh_numeral_char(chars[i + 2])
-            && matches!(chars[i + 3], '日' | '号' | '十')
-        {
-            return true;
-        }
-    }
-    false
+    crate::numeric_itn::contains_candidate_spoken_chinese_number(draft)
 }
 
 /// Exact rational representation `num / 10^scale` for lossless numeric comparison without float
@@ -790,6 +743,11 @@ pub fn verify_and_repair_numeric_fidelity(draft: &str, polished: &str) -> String
                         changed = true;
                     }
                     out.push_str(&repaired);
+                } else if let Some(repaired) = repair_structured_expression_span(&before, &after) {
+                    if repaired != after {
+                        changed = true;
+                    }
+                    out.push_str(&repaired);
                 } else {
                     out.push_str(&after);
                 }
@@ -850,6 +808,36 @@ fn repair_numeric_span(before: &str, after: &str) -> Option<String> {
     };
 
     Some(format!("{lead_ws}{fixed_core}{trail_ws}"))
+}
+
+/// Global Number-Sequence Conservation Law for multi-operand mathematical/ratio expressions:
+/// when Pass 2 rewrites a spoken math/ratio span (`before` -> `after`) without a self-repair cue
+/// and silently drops, invents, or mutates an operand (e.g. live flight-recorder #3065
+/// `"八乘十四三加五等于八。"` -> `"8×14+3=8"` dropping `5`), reject the hallucinated expression
+/// and fall back to the exact deterministic
+/// [`crate::numeric_itn::normalize_structured_numeric_itn`].
+fn repair_structured_expression_span(before: &str, after: &str) -> Option<String> {
+    let has_math_signal = after
+        .chars()
+        .any(|c| matches!(c, '+' | '-' | '×' | '÷' | '=' | ':'))
+        || before.contains('乘')
+        || before.contains("除以")
+        || before.contains('加')
+        || before.contains('减')
+        || before.contains("等于")
+        || before.contains('比');
+    if !has_math_signal {
+        return None;
+    }
+    let before_vals = crate::numeric_itn::extract_expression_operand_values(before);
+    if before_vals.len() < 2 {
+        return None;
+    }
+    let after_vals = crate::numeric_itn::extract_expression_operand_values(after);
+    if before_vals == after_vals {
+        return None;
+    }
+    Some(crate::numeric_itn::normalize_structured_numeric_itn(before))
 }
 
 #[cfg(test)]
@@ -977,6 +965,54 @@ mod tests {
         assert_eq!(
             verified_numeric_compression_slack("一共三千五百六十八条记录。", "一共3568条记录。"),
             3
+        );
+    }
+
+    #[test]
+    fn detects_spoken_multiplication_and_division_while_ignoring_idioms() {
+        // 1. Exact reproduction (`八乘十四`) and single-digit siblings (`八乘四`, `三乘五`).
+        assert!(contains_candidate_spoken_chinese_number("八乘十四"));
+        assert!(contains_candidate_spoken_chinese_number("八乘四"));
+        assert!(contains_candidate_spoken_chinese_number("三乘五"));
+        assert!(contains_candidate_spoken_chinese_number("八乘以十四"));
+        // 2. Sibling mixed Arabic/Chinese and division expressions.
+        assert!(contains_candidate_spoken_chinese_number("8乘四"));
+        assert!(contains_candidate_spoken_chinese_number("九除以三"));
+        assert!(contains_candidate_spoken_chinese_number(
+            "尺寸是八乘十四厘米。"
+        ));
+        // 3. Boundary counter-examples: prose & classical idioms must NOT trigger Pass-2 ITN.
+        assert!(!contains_candidate_spoken_chinese_number("乘车去机场"));
+        assert!(!contains_candidate_spoken_chinese_number("乘风破浪"));
+        assert!(!contains_candidate_spoken_chinese_number("千乘之国"));
+        assert!(!contains_candidate_spoken_chinese_number("千乘万骑"));
+    }
+
+    #[test]
+    fn enforces_operand_conservation_on_hallucinated_math_expressions() {
+        // 1. Exact live flight-recorder #3065 repro: Pass 2 dropped `五` (`5`) in
+        //    `八乘十四三加五等于八。` -> `8×14+3=8`. Conservation law repairs deterministically!
+        assert_eq!(
+            verify_and_repair_numeric_fidelity("八乘十四三加五等于八。", "8×14+3=8"),
+            "8×14，3+5=8。"
+        );
+        // 2. Sibling hallucinations: mutated equation result / ratio operand.
+        assert_eq!(
+            verify_and_repair_numeric_fidelity("八乘十四等于一百一十二。", "8×14=110。"),
+            "8×14=112。"
+        );
+        assert_eq!(
+            verify_and_repair_numeric_fidelity("屏幕是十六比九。", "屏幕是16:8。"),
+            "屏幕是16:9。"
+        );
+        // 3. Valid exact conversions pass untouched (including live #3063 & #3061).
+        assert_eq!(
+            verify_and_repair_numeric_fidelity("零点一九乘以六点二八。", "0.19×6.28。"),
+            "0.19×6.28。"
+        );
+        assert_eq!(
+            verify_and_repair_numeric_fidelity("八乘四十四，三乘四十五。", "8×44，3×45。"),
+            "8×44，3×45。"
         );
     }
 }
