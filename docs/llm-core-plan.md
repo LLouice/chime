@@ -107,16 +107,21 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
   - convert-pinyin：`nihaoshijie` → `你好世界`；
   - rewrite --instruction「请改写得更正式」：`该方案尚可，我们再作进一步考量。`
 - `MACOSX_DEPLOYMENT_TARGET=14.0 cargo build -p chime-ffi`：通过；Swift `swift build`：**Build complete**；`swift test`：**38 tests / 0 failures**（原 32 + 新增 6 个 LLM 模型/校验测试）。
-- 构建 `dist/Chime.app`：`make swift-build`（release Rust FFI + Swift `ChimeIME`）成功；将 release 二进制与同版本 v0.43.1 已安装 app 只读复制的基础资源组装为 `dist/Chime.app`，ad-hoc 签名 `codesign --verify --deep --strict` 通过；**已安装 `~/Library/Input Methods/Chime.app` 与用户 `config.toml` 未修改**。
+- 构建 `dist/Chime.app`：`make swift-build`（release Rust FFI + Swift `ChimeIME`）成功；将 release 二进制与同版本 v0.43.1 已安装 app 只读复制的基础资源组装为 `dist/Chime.app`，ad-hoc 签名 `codesign --verify --deep --strict` 通过；构建阶段未修改已安装 app/`config.toml`，随后 M0 真机验证时已备份并安装新包（见下）。
 
 ### 安装 / 使用 / 回滚
-- **试装前备份**：`cp -R "$HOME/Library/Input Methods/Chime.app" "$HOME/Library/Input Methods/Chime.app.bak"`；退出旧 Chime 进程后，将 `dist/Chime.app` 替换到 `~/Library/Input Methods/Chime.app`（保留 `~/Library/Application Support/Chime/config.toml` 与 `llm.toml`）；必要时 `lsregister -f` 并重启输入法/重新选择输入源。当前仅完成了 `dist/Chime.app` 构建，**尚未替换已安装 app**。
+- **已执行安装**：官方 app 备份在 `~/Library/Application Support/Chime/backups/Chime-v0.43.1-official-20261224.app`；`dist/Chime.app` 已替换到 `~/Library/Input Methods/Chime.app`（保留 `config.toml` 与 `llm.toml`），并完成 M0 真机验证。回滚时退出 Chime 后将备份复制回原位。下一里程碑与 UX 设计见 `docs/ai-product-roadmap.md`（M1 无感 AI 输入：自动整句候选 + Option+Return 动作胶囊 + 流式/取消 + 完整设置持久化）。
 - **配置**：打开偏好设置 →「词库与 AI」→「AI 润色与远程 LLM」，填写 Base URL / 模型 / API Key / 超时并保存；对应 `~/Library/Application Support/Chime/llm.toml`（0600）。也可直接编辑该文件或使用 `CHIME_LLM_CONFIG` 覆盖路径。
 - **使用**：在活动输入框选中文本 → 输入法菜单选择「AI 润色选中文本 / AI 改写选中文本 / AI 翻译选中文本 / AI 摘要选中文本」；预览面板 Enter 原子替换、Esc 取消，选区变化则复制到剪贴板防误覆盖。整句拼音：选中 ASCII 拼音（如 `ni hao`）→「AI 整句拼音转换」。
 - **回滚**：退出 Chime，将备份的 `Chime.app.bak` 放回 `Chime.app`；删除或重命名 `llm.toml` 可关闭远程 AI；未改 `config.toml`；代码回滚在 `feat/llm-ai-core` 分支上进行。
 
+### M0 真机验证（2026-12-24，observed）
+- 备份官方 `Chime.app` 到 `~/Library/Application Support/Chime/backups/Chime-v0.43.1-official-20261224.app` 后，安装 `dist/Chime.app` 到 `~/Library/Input Methods/Chime.app`（ad-hoc 签名校验通过）；保留原 `config.toml`、词库与 0600 `llm.toml`。
+- TextEdit 真机验证：`nihao` 拼音候选→Space 提交 `你好`；输入法菜单显示 AI 润色/改写/翻译/摘要/整句拼音转换；AI 润色预览 417ms→Enter 替换→`Cmd+Z` 单步恢复原文；AI 摘要/翻译/改写/整句拼音（`nihaoshijie`→`你好世界`）均成功；设置页加载真实 llm.toml 并保存成功（0600、key 保留）。
+- 真机测试完成后已退出 TextEdit、关闭设置窗口；Chime 新进程 PID 35427 由 o2ctl 服务 `chime` 登记。
+
 ### 已知边界 / 风险（后续 Phase）
-- 未做真实 IMK 宿主手测：按约束没有替换/重启已安装 Chime；菜单、设置页、预览键盘交互与撤销需安装 `dist/Chime.app` 后确认（安装前备份）。
+- 已做 M0 真机 TextEdit 菜单/设置/撤销手测；其他宿主（Terminal、Safari/Chrome、Notes、VS Code、微信）仍待 M1/M3 覆盖。
 - `dist/Chime.app` 为本地 ad-hoc 签名测试包，未做 Developer ID 公证；正式替换前可按需重签。
 - 整句拼音目前是选区入口，不读取活动 preedit/候选路径；后续将接入独立 AI 输入模式并保留 Rime 快路径。
 - SSE 流式仅在核心 crate + CLI；FFI/Swift 仍走非流式，Esc 只取消 UI 并忽略迟到结果，无法中断已发出的 HTTP；timeout 覆盖整个请求（长流不会按分片重置）。
