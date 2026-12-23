@@ -2,15 +2,18 @@
 //!
 //! This crate is intentionally independent from the local neural/Rime engine: it reads an optional
 //! `llm.toml` file, calls `/chat/completions`, and exposes small, testable task methods for
-//! selected-text rewriting, polishing, and whole-sentence pinyin conversion. Disabled or missing
-//! configuration never affects Chime's normal input path.
+//! selected-text rewriting, polishing, translation, summarization, and whole-sentence pinyin
+//! conversion, plus optional Server-Sent Events streaming. Disabled or missing configuration
+//! never affects Chime's normal input path.
 //!
 //! Default config path: `~/Library/Application Support/Chime/llm.toml`. Set `CHIME_LLM_CONFIG`
 //! to override it for tests or alternate deployments.
 
 use std::{
     fs,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -37,6 +40,34 @@ You are Chime's precise writing assistant. Rewrite the user's selected text acco
      instruction. Preserve the original meaning, facts, names, numbers, URLs, code identifiers, \
      and language unless the instruction explicitly asks for a translation or a different style. \
      Output ONLY the rewritten text: no explanation, no quotes, and no Markdown fences.";
+
+/// System prompt for translation tasks.
+pub const TRANSLATE_SYSTEM_PROMPT: &str =
+    "\
+You are Chime's precise translation assistant. Translate the user's text according to the \
+     instruction. Preserve the meaning, tone, facts, names, numbers, URLs, and code identifiers. \
+     Output ONLY the translation: no explanation, no quotes, and no Markdown fences.";
+
+/// Default translation instruction when the source text is non-CJK (translate into Chinese).
+pub const DEFAULT_TRANSLATE_TO_CHINESE_INSTRUCTION: &str = "Translate the following text into \
+                                                            natural, idiomatic Simplified \
+                                                            Chinese. Output only the translation.";
+
+/// Default translation instruction when the source text contains CJK characters (translate into
+/// English).
+pub const DEFAULT_TRANSLATE_TO_ENGLISH_INSTRUCTION: &str =
+    "Translate the following text into natural, idiomatic English. Output only the translation.";
+
+/// System prompt for summarization tasks.
+pub const SUMMARIZE_SYSTEM_PROMPT: &str =
+    "\
+You are Chime's precise summarization assistant. Summarize the user's text according to the \
+     instruction. Preserve key facts, numbers, names, and conclusions while removing redundancy. \
+     Output ONLY the summary: no explanation, no quotes, and no Markdown fences.";
+
+/// Default summarization instruction when the caller supplies none.
+pub const DEFAULT_SUMMARIZE_INSTRUCTION: &str =
+    "Summarize the following text concisely in its original language. Output only the summary.";
 
 /// System prompt for whole-sentence pinyin conversion (borrowed from the proven DS Input prompt).
 pub const PINYIN_SYSTEM_PROMPT: &str =
@@ -79,6 +110,83 @@ pub enum LlmError {
     #[error("LLM returned empty content")]
     Empty,
 }
+
+/// Built-in text tasks supported by [`LlmClient::run_task`] and [`LlmClient::run_task_stream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmTask {
+    /// Rewrite the text according to an optional instruction.
+    Rewrite,
+    /// Polish the text with Chime's default instruction.
+    Polish,
+    /// Translate the text; direction is detected automatically unless an instruction overrides it.
+    Translate,
+    /// Summarize the text concisely.
+    Summarize,
+}
+
+impl LlmTask {
+    /// Returns the lowercase task name used by CLI and FFI callers.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rewrite => "rewrite",
+            Self::Polish => "polish",
+            Self::Translate => "translate",
+            Self::Summarize => "summarize",
+        }
+    }
+
+    /// Parses `rewrite`, `polish`, `translate`, or `summarize` (case-insensitive).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError::Config`] when `value` is not one of the supported tasks.
+    pub fn parse(value: &str) -> Result<Self, LlmError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "rewrite" => Ok(Self::Rewrite),
+            "polish" => Ok(Self::Polish),
+            "translate" => Ok(Self::Translate),
+            "summarize" => Ok(Self::Summarize),
+            other => Err(LlmError::Config(format!("unsupported LLM task: {other}"))),
+        }
+    }
+}
+
+/// Target language chosen automatically for [`LlmTask::Translate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslationTarget {
+    /// Translate non-CJK text into Simplified Chinese.
+    Chinese,
+    /// Translate CJK text into English.
+    English,
+}
+
+/// Chooses the automatic translation direction for `text`.
+///
+/// Text containing any CJK character translates into English; all other text translates into
+/// Chinese.
+#[must_use]
+pub fn detect_translation_target(text: &str) -> TranslationTarget {
+    if text.chars().any(is_cjk_character) {
+        TranslationTarget::English
+    } else {
+        TranslationTarget::Chinese
+    }
+}
+
+fn is_cjk_character(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7A3}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2FA1F}'
+    )
+}
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Persistent remote LLM settings loaded from `llm.toml`.
 ///
@@ -154,23 +262,25 @@ impl LlmConfig {
         Self::load(&path).map(Some)
     }
 
-    /// Saves this config as pretty TOML, creating parent directories and restricting permissions.
+    /// Saves this config as pretty TOML atomically, creating parent directories and restricting
+    /// permissions to `0600`.
+    ///
+    /// The new content is written to a sibling temporary file first and renamed into place, so a
+    /// failed write never truncates or corrupts an existing config file.
     ///
     /// # Errors
     ///
     /// Returns an I/O or serialization error when the file cannot be written.
     pub fn save(&self, path: &Path) -> Result<(), LlmError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             fs::create_dir_all(parent)?;
         }
         let text = toml::to_string_pretty(self)
             .map_err(|e| LlmError::Config(format!("cannot serialize LLM config: {e}")))?;
-        fs::write(path, text)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        }
+        write_config_atomic(path, &text)?;
         Ok(())
     }
 
@@ -220,6 +330,53 @@ impl LlmConfig {
     }
 }
 
+fn write_config_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let file_name = if file_name.is_empty() {
+        "llm.toml".to_string()
+    } else {
+        file_name
+    };
+    let (temp_path, mut file) = loop {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    };
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        file.write_all(text.as_bytes())?;
+        file.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        drop(file);
+        fs::rename(&temp_path, path)
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    write_result
+}
+
 /// One prior rewrite instruction/response pair used as conversation history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RewriteTurn {
@@ -265,6 +422,24 @@ struct ChatChoice {
 
 #[derive(Deserialize)]
 struct ChoiceMessage {
+    #[serde(default)]
+    content: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StreamChunk {
+    #[serde(default)]
+    choices: Vec<StreamChoice>,
+}
+
+#[derive(Deserialize)]
+struct StreamChoice {
+    #[serde(default)]
+    delta: StreamDelta,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StreamDelta {
     #[serde(default)]
     content: Option<String>,
 }
@@ -364,6 +539,65 @@ impl LlmClient {
         self.rewrite(text, DEFAULT_REWRITE_INSTRUCTION, &[])
     }
 
+    /// Translates `text` automatically (CJK to English, otherwise to Chinese), or follows
+    /// `instruction` when it is non-empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError`] for empty input or any network/API/parse failure.
+    pub fn translate(&self, text: &str, instruction: Option<&str>) -> Result<String, LlmError> {
+        self.run_task(LlmTask::Translate, text, instruction)
+    }
+
+    /// Summarizes `text` concisely, or follows `instruction` when it is non-empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError`] for empty input or any network/API/parse failure.
+    pub fn summarize(&self, text: &str, instruction: Option<&str>) -> Result<String, LlmError> {
+        self.run_task(LlmTask::Summarize, text, instruction)
+    }
+
+    /// Runs a built-in task (`rewrite`, `polish`, `translate`, or `summarize`).
+    ///
+    /// An empty or `None` `instruction` selects the task's default instruction, including the
+    /// automatic translation direction for [`LlmTask::Translate`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError`] for empty input or any network/API/parse failure.
+    pub fn run_task(
+        &self,
+        task: LlmTask,
+        text: &str,
+        instruction: Option<&str>,
+    ) -> Result<String, LlmError> {
+        let messages = build_task_messages(task, text, instruction.unwrap_or_default())?;
+        self.complete(&messages)
+    }
+
+    /// Runs a built-in task using OpenAI-compatible SSE streaming.
+    ///
+    /// `on_delta` receives each non-empty `choices[0].delta.content` fragment as it arrives and
+    /// returns `true` to continue or `false` to stop reading early. Reasoning deltas (such as
+    /// `reasoning_content`) are ignored, and `data: [DONE]` terminates the stream. The returned
+    /// string is the accumulated, sanitized output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError`] for empty input, HTTP/network failures, malformed stream chunks, or
+    /// empty content before termination.
+    pub fn run_task_stream(
+        &self,
+        task: LlmTask,
+        text: &str,
+        instruction: Option<&str>,
+        mut on_delta: impl FnMut(&str) -> bool,
+    ) -> Result<String, LlmError> {
+        let messages = build_task_messages(task, text, instruction.unwrap_or_default())?;
+        self.complete_stream(&messages, &mut on_delta)
+    }
+
     /// Converts a whole-sentence pinyin buffer into natural Chinese.
     ///
     /// # Errors
@@ -380,21 +614,24 @@ impl LlmClient {
         self.complete(&messages)
     }
 
-    fn complete(&self, messages: &[ChatMessage]) -> Result<String, LlmError> {
+    fn send_chat_request(
+        &self,
+        messages: &[ChatMessage],
+        stream: bool,
+    ) -> Result<ureq::Response, LlmError> {
         let url = format!("{}/chat/completions", self.config.normalized_base_url());
         let request = ChatRequest {
             model: self.config.model.trim(),
             messages,
             temperature: self.config.temperature,
             max_tokens: self.config.max_tokens,
-            stream: false,
+            stream,
         };
         let body = serde_json::to_string(&request)
             .map_err(|e| LlmError::Parse(format!("cannot encode chat request: {e}")))?;
         let auth = format!("Bearer {}", self.config.api_key.trim());
 
-        let response = self
-            .agent
+        self.agent
             .post(&url)
             .set("Authorization", &auth)
             .set("Content-Type", "application/json")
@@ -408,8 +645,11 @@ impl LlmClient {
                     ))
                 }
                 ureq::Error::Transport(transport) => LlmError::Network(transport.to_string()),
-            })?;
+            })
+    }
 
+    fn complete(&self, messages: &[ChatMessage]) -> Result<String, LlmError> {
+        let response = self.send_chat_request(messages, false)?;
         let response_text = response
             .into_string()
             .map_err(|e| LlmError::Network(e.to_string()))?;
@@ -429,6 +669,113 @@ impl LlmClient {
         }
         Ok(cleaned)
     }
+
+    fn complete_stream(
+        &self,
+        messages: &[ChatMessage],
+        on_delta: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<String, LlmError> {
+        let response = self.send_chat_request(messages, true)?;
+        let mut reader = BufReader::new(response.into_reader());
+        let mut accumulated = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let bytes = reader
+                .read_line(&mut line)
+                .map_err(|err| LlmError::Network(err.to_string()))?;
+            if bytes == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            let Some(payload) = trimmed.strip_prefix("data:") else {
+                continue;
+            };
+            let payload = payload.trim();
+            if payload.is_empty() {
+                continue;
+            }
+            if payload == "[DONE]" {
+                break;
+            }
+            let chunk: StreamChunk = serde_json::from_str(payload)
+                .map_err(|err| LlmError::Parse(format!("bad stream chunk: {err}")))?;
+            if let Some(content) = chunk
+                .choices
+                .into_iter()
+                .next()
+                .and_then(|choice| choice.delta.content)
+                && !content.is_empty()
+            {
+                accumulated.push_str(&content);
+                if !on_delta(&content) {
+                    break;
+                }
+            }
+        }
+        let cleaned = sanitize_output(&accumulated);
+        if cleaned.is_empty() {
+            return Err(LlmError::Empty);
+        }
+        Ok(cleaned)
+    }
+}
+
+fn build_task_messages(
+    task: LlmTask,
+    text: &str,
+    instruction: &str,
+) -> Result<Vec<ChatMessage>, LlmError> {
+    if text.trim().is_empty() {
+        return Err(LlmError::Config("input text is empty".to_string()));
+    }
+    let instruction = instruction.trim();
+    let messages = match task {
+        LlmTask::Rewrite => {
+            let effective = if instruction.is_empty() {
+                DEFAULT_REWRITE_INSTRUCTION
+            } else {
+                instruction
+            };
+            vec![
+                ChatMessage::new("system", REWRITE_SYSTEM_PROMPT),
+                ChatMessage::new("user", rewrite_user_prompt(text, effective)),
+            ]
+        }
+        LlmTask::Polish => vec![
+            ChatMessage::new("system", REWRITE_SYSTEM_PROMPT),
+            ChatMessage::new(
+                "user",
+                rewrite_user_prompt(text, DEFAULT_REWRITE_INSTRUCTION),
+            ),
+        ],
+        LlmTask::Translate => {
+            let effective = if instruction.is_empty() {
+                match detect_translation_target(text) {
+                    TranslationTarget::Chinese => DEFAULT_TRANSLATE_TO_CHINESE_INSTRUCTION,
+                    TranslationTarget::English => DEFAULT_TRANSLATE_TO_ENGLISH_INSTRUCTION,
+                }
+            } else {
+                instruction
+            };
+            vec![
+                ChatMessage::new("system", TRANSLATE_SYSTEM_PROMPT),
+                ChatMessage::new("user", task_user_prompt(text, effective)),
+            ]
+        }
+        LlmTask::Summarize => {
+            let effective = if instruction.is_empty() {
+                DEFAULT_SUMMARIZE_INSTRUCTION
+            } else {
+                instruction
+            };
+            vec![
+                ChatMessage::new("system", SUMMARIZE_SYSTEM_PROMPT),
+                ChatMessage::new("user", task_user_prompt(text, effective)),
+            ]
+        }
+    };
+    Ok(messages)
 }
 
 fn rewrite_user_prompt(selected_text: &str, instruction: &str) -> String {
@@ -436,6 +783,14 @@ fn rewrite_user_prompt(selected_text: &str, instruction: &str) -> String {
         "Instruction: {}\n\nSelected text:\n{}",
         instruction.trim(),
         selected_text.trim()
+    )
+}
+
+fn task_user_prompt(text: &str, instruction: &str) -> String {
+    format!(
+        "Instruction: {}\n\nText:\n{}",
+        instruction.trim(),
+        text.trim()
     )
 }
 
@@ -536,6 +891,30 @@ mod tests {
             }
         }
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn mock_sse_server(body: &'static str) -> (String, JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("mock addr");
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let request = read_http_request(&mut stream);
+            let mut framed = String::new();
+            let chars: Vec<char> = body.chars().collect();
+            for piece in chars.chunks(9) {
+                let chunk: String = piece.iter().collect();
+                framed.push_str(&format!("{:x}\r\n{chunk}\r\n", chunk.len()));
+            }
+            framed.push_str("0\r\n\r\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: \
+                 chunked\r\nConnection: close\r\n\r\n{framed}"
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            request
+        });
+        (format!("http://{addr}/v1"), handle)
     }
 
     fn test_config(base_url: &str) -> LlmConfig {
@@ -656,5 +1035,176 @@ mod tests {
         let request = handle.join().expect("join");
         assert!(request.contains("Convert toneless Hanyu Pinyin"));
         assert!(request.contains("nihaoshijie"));
+    }
+
+    #[test]
+    fn task_prompts_cover_translate_direction_override_and_summarize() {
+        let zh_target = build_task_messages(LlmTask::Translate, "Hello world", "").expect("prompt");
+        assert_eq!(zh_target[0].content, TRANSLATE_SYSTEM_PROMPT);
+        assert!(zh_target[1].content.contains("Simplified Chinese"));
+        assert!(zh_target[1].content.contains("Hello world"));
+        let en_target = build_task_messages(LlmTask::Translate, "你好，世界", "").expect("prompt");
+        assert!(en_target[1].content.contains("idiomatic English"));
+        assert!(!en_target[1].content.contains("Simplified Chinese"));
+        let custom = build_task_messages(LlmTask::Translate, "你好", "翻译成日语").expect("prompt");
+        assert!(custom[0].content == TRANSLATE_SYSTEM_PROMPT);
+        assert!(custom[1].content.contains("翻译成日语"));
+        assert!(!custom[1].content.contains("idiomatic English"));
+
+        let summarize = build_task_messages(LlmTask::Summarize, "很长的原文", "").expect("prompt");
+        assert_eq!(summarize[0].content, SUMMARIZE_SYSTEM_PROMPT);
+        assert!(summarize[1].content.contains("concisely"));
+        assert!(summarize[1].content.contains("很长的原文"));
+        let summarize_custom =
+            build_task_messages(LlmTask::Summarize, "原文", "只保留三条要点").expect("prompt");
+        assert!(summarize_custom[1].content.contains("只保留三条要点"));
+        assert!(
+            !summarize_custom[1]
+                .content
+                .contains(DEFAULT_SUMMARIZE_INSTRUCTION)
+        );
+
+        let polish = build_task_messages(LlmTask::Polish, "原文", "ignored").expect("prompt");
+        assert_eq!(polish[0].content, REWRITE_SYSTEM_PROMPT);
+        assert!(polish[1].content.contains(DEFAULT_REWRITE_INSTRUCTION));
+        let rewrite = build_task_messages(LlmTask::Rewrite, "原文", "更正式").expect("prompt");
+        assert!(rewrite[1].content.contains("更正式"));
+        assert!(build_task_messages(LlmTask::Polish, "   ", "").is_err());
+
+        assert_eq!(
+            detect_translation_target("Hello 123"),
+            TranslationTarget::Chinese
+        );
+        assert_eq!(
+            detect_translation_target("你好 123"),
+            TranslationTarget::English
+        );
+        assert_eq!(
+            detect_translation_target("こんにちは"),
+            TranslationTarget::English
+        );
+        assert_eq!(detect_translation_target(""), TranslationTarget::Chinese);
+        assert_eq!(
+            LlmTask::parse("Translate").expect("parse"),
+            LlmTask::Translate
+        );
+        assert_eq!(
+            LlmTask::parse("summarize").expect("parse").as_str(),
+            "summarize"
+        );
+        assert!(LlmTask::parse("unknown").is_err());
+    }
+
+    #[test]
+    fn translate_and_summarize_use_expected_prompts_over_http() {
+        let (base_url, handle) =
+            mock_server(200, r#"{"choices":[{"message":{"content":"你好世界"}}]}"#);
+        let client = LlmClient::new(test_config(&base_url)).expect("client");
+        assert_eq!(
+            client.translate("Hello world", None).expect("translate"),
+            "你好世界"
+        );
+        let request = handle.join().expect("join");
+        assert!(request.contains("Simplified Chinese"));
+        assert!(!request.contains("idiomatic English"));
+        assert!(request.contains("Hello world"));
+
+        let (base_url, handle) =
+            mock_server(200, r#"{"choices":[{"message":{"content":"精简摘要"}}]}"#);
+        let client = LlmClient::new(test_config(&base_url)).expect("client");
+        assert_eq!(
+            client
+                .summarize("一段很长的文字", Some("只保留三点"))
+                .expect("summarize"),
+            "精简摘要"
+        );
+        let request = handle.join().expect("join");
+        assert!(request.contains("summarization assistant"));
+        assert!(request.contains("只保留三点"));
+        assert!(request.contains("一段很长的文字"));
+    }
+
+    #[test]
+    fn output_cleaning_strips_fences_quotes_and_whitespace() {
+        assert_eq!(sanitize_output("  \"hello\"  "), "hello");
+        assert_eq!(sanitize_output("```markdown\n结果\n```"), "结果");
+        assert_eq!(sanitize_output("```text\n\"quoted\"\n```"), "quoted");
+        assert_eq!(sanitize_output("“中文”"), "中文");
+        assert_eq!(sanitize_output("'single'"), "single");
+        assert_eq!(sanitize_output("  plain text  "), "plain text");
+        assert_eq!(sanitize_output("\"unmatched"), "\"unmatched");
+        assert_eq!(sanitize_output("   "), "");
+    }
+
+    #[test]
+    fn sse_streaming_emits_content_ignores_reasoning_and_stops_on_done() {
+        const BODY: &str = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"\
+                            }}]}\n\ndata:{\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n\ndata: \
+                            {\"choices\":[{\"delta\":{\"content\":\"好\",\"reasoning_content\":\"\
+                            more\"}}]}\n\ndata: [DONE]\n\ndata: \
+                            {\"choices\":[{\"delta\":{\"content\":\"不该出现\"}}]}\n\n";
+        let (base_url, handle) = mock_sse_server(BODY);
+        let client = LlmClient::new(test_config(&base_url)).expect("client");
+        let mut deltas = Vec::new();
+        let output = client
+            .run_task_stream(LlmTask::Translate, "Hello world", None, |delta| {
+                deltas.push(delta.to_string());
+                true
+            })
+            .expect("stream");
+        assert_eq!(deltas, vec!["你".to_string(), "好".to_string()]);
+        assert_eq!(output, "你好");
+        let request = handle.join().expect("join");
+        assert!(request.contains("\"stream\":true"));
+        assert!(request.contains("Simplified Chinese"));
+        assert!(request.contains("Hello world"));
+    }
+
+    #[test]
+    fn sse_streaming_can_stop_early_and_reports_http_errors() {
+        const BODY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"一\"}}]}\n\ndata: \
+                            {\"choices\":[{\"delta\":{\"content\":\"二\"}}]}\n\ndata: \
+                            {\"choices\":[{\"delta\":{\"content\":\"三\"}}]}\n\ndata: [DONE]\n\n";
+        let (base_url, handle) = mock_sse_server(BODY);
+        let client = LlmClient::new(test_config(&base_url)).expect("client");
+        let mut count = 0;
+        let output = client
+            .run_task_stream(LlmTask::Summarize, "原文", None, |_delta| {
+                count += 1;
+                false
+            })
+            .expect("stream");
+        assert_eq!(count, 1);
+        assert_eq!(output, "一");
+        let request = handle.join().expect("join");
+        assert!(request.contains("\"stream\":true"));
+
+        let (base_url, handle) = mock_server(500, r#"{"error":{"message":"overloaded"}}"#);
+        let client = LlmClient::new(test_config(&base_url)).expect("client");
+        let err = client
+            .run_task_stream(LlmTask::Summarize, "原文", None, |_| true)
+            .expect_err("500");
+        assert!(matches!(err, LlmError::Api(_)));
+        assert!(err.to_string().contains("overloaded"));
+        let _ = handle.join().expect("join");
+    }
+
+    #[test]
+    fn sse_streaming_rejects_malformed_or_empty_streams() {
+        let (base_url, handle) = mock_sse_server("data: not-json\n\n");
+        let client = LlmClient::new(test_config(&base_url)).expect("client");
+        let err = client
+            .run_task_stream(LlmTask::Summarize, "原文", None, |_| true)
+            .expect_err("bad chunk");
+        assert!(matches!(err, LlmError::Parse(_)));
+        let _ = handle.join().expect("join");
+
+        let (base_url, handle) = mock_sse_server("data: [DONE]\n\n");
+        let client = LlmClient::new(test_config(&base_url)).expect("client");
+        let err = client
+            .run_task_stream(LlmTask::Summarize, "原文", None, |_| true)
+            .expect_err("empty");
+        assert!(matches!(err, LlmError::Empty));
+        let _ = handle.join().expect("join");
     }
 }

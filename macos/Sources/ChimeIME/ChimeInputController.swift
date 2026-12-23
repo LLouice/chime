@@ -102,6 +102,30 @@ public final class ChimeInputController: IMKInputController {
         aiPolishItem.target = self
         menu.addItem(aiPolishItem)
 
+        let aiTranslateItem = NSMenuItem(
+            title: LLMTask.translate.menuTitle,
+            action: #selector(aiTranslateSelectedText(_:)),
+            keyEquivalent: ""
+        )
+        aiTranslateItem.target = self
+        menu.addItem(aiTranslateItem)
+
+        let aiSummarizeItem = NSMenuItem(
+            title: LLMTask.summarize.menuTitle,
+            action: #selector(aiSummarizeSelectedText(_:)),
+            keyEquivalent: ""
+        )
+        aiSummarizeItem.target = self
+        menu.addItem(aiSummarizeItem)
+
+        let aiConvertPinyinItem = NSMenuItem(
+            title: LLMTask.convertPinyin.menuTitle,
+            action: #selector(aiConvertPinyinSelectedText(_:)),
+            keyEquivalent: ""
+        )
+        aiConvertPinyinItem.target = self
+        menu.addItem(aiConvertPinyinItem)
+
         let lastVoice = MainActor.assumeIsolated { ChimeVoiceController.shared.lastCompletedTranscript }
         if !lastVoice.isEmpty {
             let copyVoiceItem = NSMenuItem(
@@ -214,11 +238,28 @@ public final class ChimeInputController: IMKInputController {
     }
 
     @objc public func aiPolishSelectedText(_ sender: Any?) {
+        presentLLMTask(.polish)
+    }
+
+    @objc public func aiTranslateSelectedText(_ sender: Any?) {
+        presentLLMTask(.translate)
+    }
+
+    @objc public func aiSummarizeSelectedText(_ sender: Any?) {
+        presentLLMTask(.summarize)
+    }
+
+    @objc public func aiConvertPinyinSelectedText(_ sender: Any?) {
+        presentLLMTask(.convertPinyin)
+    }
+
+    private func presentLLMTask(_ task: LLMTask) {
         let key = ObjectIdentifier(self)
         // `IMKTextInput` is main-thread confined but not annotated Sendable; mirror activateServer().
         nonisolated(unsafe) let fallbackClient = self.client()
         MainActor.assumeIsolated {
             LLMRewriteController.shared.present(
+                task: task,
                 controllerKey: key,
                 fallbackClient: fallbackClient
             )

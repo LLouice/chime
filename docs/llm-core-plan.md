@@ -1,25 +1,25 @@
 # Chime AI / LLM 能力开发计划
 
 时间：2026-12-24
-状态：Phase 1 已完成并提交于自用分支 `feat/llm-ai-core`（Phase 2 待开发）
+状态：Phase 1 / Phase 2 已完成并提交于自用分支 `feat/llm-ai-core`（Phase 3 收尾验证见下）
 
 ## 目标
 
 在 Chime 现有成熟输入法宿主（Rust 核心 + Swift 6 IMK）上，逐步加入不依赖闭源 UnimeType 的自研 AI 能力：
 
-1. **Phase 1（当前）**：OpenAI-compatible 远程 LLM 基础层，支持选区润色/改写与整句拼音转中文；
+1. **Phase 1（基础层，已完成）**：OpenAI-compatible 远程 LLM 基础层，支持选区润色/改写与整句拼音转中文；
    - 纯 Rust 核心 `crates/llm`，配置独立放在 `~/Library/Application Support/Chime/llm.toml`；
    - 提供 CLI `chime llm ...` 与 C FFI；
    - Swift 宿主在输入法菜单提供「AI 润色选中文本」入口，复用 `RewritePreviewPanel` 的确认/取消/原子替换体验；
    - 不覆盖/不改动已安装的 `~/Library/Input Methods/Chime.app`，不改变默认 Rime/神经拼音路径；
    - 任何 LLM 失败都只影响 AI 功能本身，不影响普通打字。
-2. **Phase 2（后续）**：整句拼音转换接入候选/预编辑、上下文与个人词库、识别（语音/图像/选区）与更多模型能力。
+2. **Phase 2（已实现于本分支）**：`llm.toml` 设置页编辑、多任务 LLM（rewrite/polish/translate/summarize）、SSE 流式核心/CLI、选区翻译/摘要/整句拼音入口与配置 FFI；后续候选/预编辑直连、上下文与个人词库、识别（语音/图像/选区）继续演进。
 
 ## 设计约束
 
 - `llm.toml` 与 Chime 原生 `config.toml` 解耦，避免 Swift 设置 DTO 往返时丢失字段；后续再并入正式设置页。
 - API key 只存在本地 `llm.toml`（0600），不写死到源码/日志，不在 Swift/CLI 输出。
-- 请求使用标准 `POST {base_url}/chat/completions`，`stream: false` 先保证稳定性；超时、非 2xx、坏 JSON、空内容均返回有结构的错误。
+- 请求使用标准 `POST {base_url}/chat/completions`：FFI/Swift 保持非流式稳定路径，Rust 核心与 CLI 提供 SSE 流式（`stream: true`）；超时、非 2xx、坏 JSON、空内容均返回有结构的错误。
 - 默认不改用户现有 `config.toml`；LLM 是可选增强，禁用时与上游 Chime 行为一致。
 
 ## Phase 1 验收
@@ -82,10 +82,50 @@ cd macos
 MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 ```
 
-## Phase 2 待办
+## Phase 2 实施结果（2026-12-24，observed）
 
-- 构建/安装新版 Chime 后完成 IMK 宿主内「AI 润色选中文本」端到端手测与截图/日志留档。
-- 将 LLM 整句拼音转换接入 Chime 候选/提交路径（先独立 AI 模式，保留 Rime 快路径）。
-- 设置页配置模型、base_url、API key（优先 Keychain）、触发方式与隐私开关；llm.toml 与设置 DTO 的迁移策略。
-- 流式 SSE 预览、取消旧请求、缓存与防抖；引入 diff 预览与多轮追问。
-- 识别能力（可选语音/OCR 输入）与上下文润色策略。
+### 已落地
+- **Rust `chime-llm`**：新增 `LlmTask`（`rewrite`/`polish`/`translate`/`summarize`）、`TranslationTarget` 自动方向（含 CJK→英文，否则→中文，可由 instruction 覆盖）、`LlmClient::translate/summarize/run_task`；新增 `run_task_stream` SSE 解析（`choices[0].delta.content`，忽略 reasoning，`[DONE]` 结束，回调返回 `false` 可提前停止）与单元测试；`LlmConfig::save` 改为同目录临时文件 + rename 原子写入并保持 `0600`。
+- **C FFI**：`crates/ffi/src/llm.rs` 与 `chime_ffi.h` 新增：
+  - `chime_llm_config_json(const char *config_path)`（返回 `ok/text/error/config`；文件不存在返回默认配置，错误对 api_key 脱敏）；
+  - `chime_llm_save_config_json(const char *config_json, const char *config_path)`（校验后原子保存，失败不破坏原文件；成功 `text="saved"`）；
+  - `chime_llm_apply(task, text, instruction, config_path)`（支持 rewrite/polish/translate/summarize；统一 `{ok,text,error}`）。
+  - 全部走 `ffi_guard`；原有 `chime_llm_status_json` / `chime_llm_rewrite` / `chime_llm_convert_pinyin` 保持兼容。
+- **CLI**：`chime llm` 新增 `translate` / `summarize`，并为 `rewrite` / `polish` / `translate` / `summarize` 增加可选 `--stream`（实时输出 SSE delta）。
+- **Swift 设置页**：新增 `LLMConfigModel.swift`（DTO/编解码/任务映射/`LLMSettingsStore`）；`SettingsWindow.swift` 的「词库与 AI」Tab 新增「AI 润色与远程 LLM（llm.toml）」：启用开关、Base URL、模型 ID、API Key `SecureField`、timeout_ms、保存/重新载入与中文状态提示；后台调用 FFI，保存 0600，失败保留草稿和原文件；key 不入日志。`temperature` / `max_tokens` 不在 UI 展示但保存时原样保留。
+- **Swift 菜单/控制器**：`LLMRewriteController` 泛化为 polish / translate / summarize / convert-pinyin 任务，复用 `RewritePreviewPanel` 与选区 range+文本双重校验原子替换、Enter/Esc、复制、迟到响应忽略；`ChimeInputController.menu()` 新增「AI 翻译选中文本」「AI 摘要选中文本」「AI 整句拼音转换」（保留「AI 润色选中文本」）。整句拼音当前作用于**选中 ASCII 拼音**（例如选中 `ni hao`），尚未直接读取活动 preedit。
+- **文件**：`crates/llm/src/lib.rs`、`crates/ffi/src/llm.rs`、`crates/ffi/include/chime_ffi.h`、`apps/cli/src/main.rs`、`macos/Sources/ChimeIME/{LLMConfigModel,LLMRewriteController,ChimeInputController,SettingsWindow}.swift`、`macos/Tests/ChimeIMETests/LLMTaskModelTests.swift`。
+
+### 验证证据（最终状态实测）
+- `cargo test -p chime-llm`：**13 passed**（含多任务 prompt、翻译方向、SSE chunked/early-stop/error 测试）。
+- `cargo test -p chime-ffi --lib llm`：**8 passed**（含配置 JSON/保存 0600/失败保留原文件/错误脱敏/多任务 apply）。
+- `cargo check -p chime-cli`：通过；`cargo clippy -p chime-llm -p chime-ffi -p chime-cli --lib --bins -- -D warnings`：通过；`cargo +nightly fmt --all -- --check`：通过。
+- 真实本机 pilot（`http://127.0.0.1:8117/v1` + `group/deepseek-flash-a100`，key 来自 0600 `llm.toml`，未打印）：
+  - translate：「这个方案我觉得还行，不过我们可以再优化一下」→ `I think this plan is okay, but we can refine it a bit more.`
+  - summarize：返回中文简洁摘要；
+  - translate --stream：返回 `敏捷的棕色狐狸跳过了那只懒狗。`；
+  - convert-pinyin：`nihaoshijie` → `你好世界`；
+  - rewrite --instruction「请改写得更正式」：`该方案尚可，我们再作进一步考量。`
+- `MACOSX_DEPLOYMENT_TARGET=14.0 cargo build -p chime-ffi`：通过；Swift `swift build`：**Build complete**；`swift test`：**38 tests / 0 failures**（原 32 + 新增 6 个 LLM 模型/校验测试）。
+- 构建 `dist/Chime.app`：`make swift-build`（release Rust FFI + Swift `ChimeIME`）成功；将 release 二进制与同版本 v0.43.1 已安装 app 只读复制的基础资源组装为 `dist/Chime.app`，ad-hoc 签名 `codesign --verify --deep --strict` 通过；**已安装 `~/Library/Input Methods/Chime.app` 与用户 `config.toml` 未修改**。
+
+### 安装 / 使用 / 回滚
+- **试装前备份**：`cp -R "$HOME/Library/Input Methods/Chime.app" "$HOME/Library/Input Methods/Chime.app.bak"`；退出旧 Chime 进程后，将 `dist/Chime.app` 替换到 `~/Library/Input Methods/Chime.app`（保留 `~/Library/Application Support/Chime/config.toml` 与 `llm.toml`）；必要时 `lsregister -f` 并重启输入法/重新选择输入源。当前仅完成了 `dist/Chime.app` 构建，**尚未替换已安装 app**。
+- **配置**：打开偏好设置 →「词库与 AI」→「AI 润色与远程 LLM」，填写 Base URL / 模型 / API Key / 超时并保存；对应 `~/Library/Application Support/Chime/llm.toml`（0600）。也可直接编辑该文件或使用 `CHIME_LLM_CONFIG` 覆盖路径。
+- **使用**：在活动输入框选中文本 → 输入法菜单选择「AI 润色选中文本 / AI 翻译选中文本 / AI 摘要选中文本」；预览面板 Enter 原子替换、Esc 取消，选区变化则复制到剪贴板防误覆盖。整句拼音：选中 ASCII 拼音（如 `ni hao`）→「AI 整句拼音转换」。
+- **回滚**：退出 Chime，将备份的 `Chime.app.bak` 放回 `Chime.app`；删除或重命名 `llm.toml` 可关闭远程 AI；未改 `config.toml`；代码回滚在 `feat/llm-ai-core` 分支上进行。
+
+### 已知边界 / 风险（后续 Phase）
+- 未做真实 IMK 宿主手测：按约束没有替换/重启已安装 Chime；菜单、设置页、预览键盘交互与撤销需安装 `dist/Chime.app` 后确认（安装前备份）。
+- `dist/Chime.app` 为本地 ad-hoc 签名测试包，未做 Developer ID 公证；正式替换前可按需重签。
+- 整句拼音目前是选区入口，不读取活动 preedit/候选路径；后续将接入独立 AI 输入模式并保留 Rime 快路径。
+- SSE 流式仅在核心 crate + CLI；FFI/Swift 仍走非流式，Esc 只取消 UI 并忽略迟到结果，无法中断已发出的 HTTP；timeout 覆盖整个请求（长流不会按分片重置）。
+- API key 明文存 `llm.toml`（0600），尚未接 Keychain；未做 diff 预览、缓存、防抖、多轮追问、上下文策略与识别（语音/OCR）能力。
+- 当前分支提交尚未 `ovnfs land` 回主 clone；交付后可按需执行 `ovnfs land llm-ai-core`。
+
+## 后续待办
+
+- 安装 `dist/Chime.app` 做真实 IMK 宿主端到端手测与截图/日志留档。
+- 将 LLM 整句拼音转换接入 Chime 候选/提交路径（独立 AI 模式，保留 Rime 快路径）。
+- 将流式 SSE 接到 FFI/Swift 预览与真正取消；引入 diff 预览、Keychain、缓存与防抖。
+- 引入更多识别/上下文能力，持续对标 UnimeType 产品特性。

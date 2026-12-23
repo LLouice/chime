@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use chime_llm::{LlmClient, LlmConfig, LlmError};
+use chime_llm::{LlmClient, LlmConfig, LlmError, LlmTask};
 use serde::Serialize;
 
 use crate::{encode_json, ffi_guard};
@@ -36,6 +36,35 @@ impl LlmFfiResponse {
             ok: false,
             text: String::new(),
             error: Some(error.into()),
+        }
+    }
+}
+
+/// JSON payload returned by [`chime_llm_config_json`], including the full config object.
+#[derive(Debug, Serialize)]
+struct LlmConfigJsonResponse {
+    ok: bool,
+    text: String,
+    error: Option<String>,
+    config: Option<LlmConfig>,
+}
+
+impl LlmConfigJsonResponse {
+    fn success(config: LlmConfig) -> Self {
+        Self {
+            ok: true,
+            text: String::new(),
+            error: None,
+            config: Some(config),
+        }
+    }
+
+    fn failure(error: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            text: String::new(),
+            error: Some(error.into()),
+            config: None,
         }
     }
 }
@@ -93,7 +122,7 @@ fn load_enabled_client(path: &Path) -> Result<LlmClient, LlmError> {
 ///
 /// Only the config path and server message are included; `api_key` is never interpolated.
 fn friendly_error(err: &LlmError, path: &Path) -> String {
-    match err {
+    let message = match err {
         LlmError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
             format!(
                 "尚未配置 AI 润色：请创建 {}（参考 docs/llm.toml.example，权限 0600）",
@@ -113,7 +142,32 @@ fn friendly_error(err: &LlmError, path: &Path) -> String {
         LlmError::Api(message) => format!("AI 服务返回错误：{message}"),
         LlmError::Parse(message) => format!("AI 响应解析失败：{message}"),
         LlmError::Empty => "AI 返回了空内容".to_string(),
+    };
+    redact_api_key(&message, path)
+}
+
+/// Masks the configured `api_key` if a TOML parser error echoed the offending file line.
+fn redact_api_key(message: &str, path: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return message.to_string();
+    };
+    let mut redacted = message.to_string();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "api_key" {
+            continue;
+        }
+        let secret = value
+            .trim()
+            .trim_matches(|ch| ch == '"' || ch == '\'')
+            .trim();
+        if !secret.is_empty() && redacted.contains(secret) {
+            redacted = redacted.replace(secret, "***");
+        }
     }
+    redacted
 }
 
 fn status_response(path: &Path) -> LlmFfiResponse {
@@ -126,13 +180,20 @@ fn status_response(path: &Path) -> LlmFfiResponse {
 
 /// Runs `build` inside the FFI panic boundary and serializes its response. The fallback is
 /// allocated only after a panic, so the happy path performs exactly one heap allocation.
-fn guarded_json(build: impl FnOnce() -> LlmFfiResponse) -> *mut c_char {
+fn guarded_json_with<T: Serialize>(
+    build: impl FnOnce() -> T,
+    panic_fallback: impl FnOnce() -> T,
+) -> *mut c_char {
     let ptr = ffi_guard(std::ptr::null_mut(), || encode_json(&build()));
     if ptr.is_null() {
-        encode_json(&LlmFfiResponse::failure("AI 内部错误"))
+        encode_json(&panic_fallback())
     } else {
         ptr
     }
+}
+
+fn guarded_json(build: impl FnOnce() -> LlmFfiResponse) -> *mut c_char {
+    guarded_json_with(build, || LlmFfiResponse::failure("AI 内部错误"))
 }
 
 /// Reports whether `llm.toml` exists, is valid, and has `enabled = true`.
@@ -150,6 +211,133 @@ pub unsafe extern "C" fn chime_llm_status_json(config_path: *const c_char) -> *m
         // SAFETY: Caller passes null or a valid C string.
         let path = unsafe { resolve_config_path(config_path) };
         status_response(&path)
+    })
+}
+
+/// Reads `llm.toml` and returns the full configuration as JSON.
+///
+/// Response shape: `{"ok": true, "text": "", "error": null, "config": {...}}`. A missing file
+/// yields the default [`LlmConfig`] with `ok = true`; malformed or invalid TOML yields
+/// `{"ok": false, "text": "", "error": "...", "config": null}` with a Chinese error. The
+/// returned `config.api_key` is intended for the settings UI; error messages never include the
+/// key. The returned pointer must be freed with [`crate::chime_string_free`].
+///
+/// # Safety
+///
+/// `config_path` must be null or a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_llm_config_json(config_path: *const c_char) -> *mut c_char {
+    guarded_json_with(
+        || {
+            // SAFETY: Caller passes null or a valid C string.
+            let path = unsafe { resolve_config_path(config_path) };
+            if !path.exists() {
+                return LlmConfigJsonResponse::success(LlmConfig::default());
+            }
+            match LlmConfig::load(&path) {
+                Ok(config) => LlmConfigJsonResponse::success(config),
+                Err(err) => LlmConfigJsonResponse::failure(friendly_error(&err, &path)),
+            }
+        },
+        || LlmConfigJsonResponse::failure("AI 内部错误"),
+    )
+}
+
+/// Validates a JSON-encoded [`LlmConfig`] and atomically saves it as `llm.toml` (`0600`).
+///
+/// Missing parent directories are created. Validation and serialization finish before the
+/// original file is replaced, so failures never corrupt an existing config. Returns the unified
+/// `{"ok": bool, "text": String, "error": String | null}` JSON; on success `text = "saved"`.
+/// Error messages are Chinese and never include the API key. The returned pointer must be freed
+/// with [`crate::chime_string_free`].
+///
+/// # Safety
+///
+/// `config_json` and `config_path` must each be null or a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_llm_save_config_json(
+    config_json: *const c_char,
+    config_path: *const c_char,
+) -> *mut c_char {
+    guarded_json(|| {
+        // SAFETY: Caller passes null or a valid C string.
+        let raw = unsafe { opt_cstr_string(config_json) }.unwrap_or_default();
+        if raw.trim().is_empty() {
+            return LlmFfiResponse::failure("配置 JSON 为空");
+        }
+        let config: LlmConfig = match serde_json::from_str(&raw) {
+            Ok(config) => config,
+            Err(err) => {
+                return LlmFfiResponse::failure(format!("AI 配置 JSON 格式错误：{err}"));
+            }
+        };
+        // SAFETY: Caller passes null or a valid C string.
+        let path = unsafe { resolve_config_path(config_path) };
+        if let Err(err) = config.validate() {
+            return LlmFfiResponse::failure(friendly_error(&err, &path));
+        }
+        if let Err(err) = config.save(&path) {
+            let message = match err {
+                LlmError::Io(io) => format!("保存 AI 配置失败（{}）：{io}", path.display()),
+                LlmError::Config(detail) => format!("AI 配置无效：{detail}"),
+                other => friendly_error(&other, &path),
+            };
+            return LlmFfiResponse::failure(redact_api_key(&message, &path));
+        }
+        LlmFfiResponse::success("saved")
+    })
+}
+
+/// Applies a built-in LLM task to `text` through `/chat/completions`.
+///
+/// `task` must be `"rewrite"`, `"polish"`, `"translate"`, or `"summarize"`. `instruction` may be
+/// null or empty to use the task default, including automatic translation direction. Returns the
+/// unified `{"ok": bool, "text": String, "error": String | null}` JSON. The returned pointer must
+/// be freed with [`crate::chime_string_free`].
+///
+/// # Safety
+///
+/// `task`, `text`, `instruction`, and `config_path` must each be null or a valid NUL-terminated
+/// UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_llm_apply(
+    task: *const c_char,
+    text: *const c_char,
+    instruction: *const c_char,
+    config_path: *const c_char,
+) -> *mut c_char {
+    guarded_json(|| {
+        // SAFETY: Caller passes null or a valid C string.
+        let task_raw = unsafe { opt_cstr_string(task) }.unwrap_or_default();
+        if task_raw.trim().is_empty() {
+            return LlmFfiResponse::failure("任务类型为空");
+        }
+        let Ok(task) = LlmTask::parse(&task_raw) else {
+            return LlmFfiResponse::failure(format!(
+                "不支持的任务类型：{}（支持 rewrite、polish、translate、summarize）",
+                task_raw.trim()
+            ));
+        };
+        // SAFETY: Caller passes null or a valid C string.
+        let text = unsafe { opt_cstr_string(text) }.unwrap_or_default();
+        if text.trim().is_empty() {
+            let message = match task {
+                LlmTask::Translate => "请先选中要翻译的文本",
+                LlmTask::Summarize => "请先选中要总结的文本",
+                LlmTask::Rewrite | LlmTask::Polish => "请先选中要润色的文本",
+            };
+            return LlmFfiResponse::failure(message);
+        }
+        // SAFETY: Caller passes null or a valid C string.
+        let instruction = unsafe { opt_cstr_string(instruction) };
+        // SAFETY: Caller passes null or a valid C string.
+        let path = unsafe { resolve_config_path(config_path) };
+        match load_enabled_client(&path)
+            .and_then(|client| client.run_task(task, &text, instruction.as_deref()))
+        {
+            Ok(output) => LlmFfiResponse::success(output),
+            Err(err) => LlmFfiResponse::failure(friendly_error(&err, &path)),
+        }
     })
 }
 
@@ -384,5 +572,247 @@ mod tests {
             call_json(unsafe { chime_llm_convert_pinyin(std::ptr::null(), std::ptr::null()) });
         assert_eq!(value["ok"], false);
         assert!(value["error"].as_str().is_some_and(|e| e.contains("拼音")));
+    }
+
+    #[test]
+    fn config_json_missing_file_returns_default_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing.toml");
+        let c_path = CString::new(missing.to_string_lossy().into_owned()).expect("c path");
+        let value = call_json(unsafe { chime_llm_config_json(c_path.as_ptr()) });
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["text"], "");
+        assert!(value["error"].is_null());
+        let config = &value["config"];
+        assert_eq!(config["enabled"], false);
+        assert_eq!(config["base_url"], "http://127.0.0.1:8117/v1");
+        assert_eq!(config["api_key"], "");
+        assert_eq!(config["model"], "group/deepseek-flash-a100");
+        let temperature = config["temperature"].as_f64().expect("temperature");
+        assert!((temperature - 0.3).abs() < 1e-6);
+        assert_eq!(config["max_tokens"], 512);
+        assert_eq!(config["timeout_ms"], 15_000);
+    }
+
+    #[test]
+    fn config_json_loads_valid_and_redacts_key_from_toml_error() {
+        let (_dir, c_path) = temp_config(
+            "enabled = true\nbase_url = \"http://127.0.0.1:8117/v1\"\napi_key = \
+             \"sk-secret-key\"\nmodel = \"custom-model\"\ntemperature = 0.7\nmax_tokens = \
+             1024\ntimeout_ms = 20000\n",
+        );
+        let value = call_json(unsafe { chime_llm_config_json(c_path.as_ptr()) });
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["text"], "");
+        assert!(value["error"].is_null());
+        assert_eq!(value["config"]["enabled"], true);
+        assert_eq!(value["config"]["api_key"], "sk-secret-key");
+        assert_eq!(value["config"]["model"], "custom-model");
+        assert_eq!(value["config"]["max_tokens"], 1024);
+        assert_eq!(value["config"]["timeout_ms"], 20000);
+
+        let (_dir, c_path) =
+            temp_config("enabled = true\napi_key = \"sk-secret-key\"\nbase_url = [\n");
+        let ptr = unsafe { chime_llm_config_json(c_path.as_ptr()) };
+        assert!(!ptr.is_null());
+        let raw = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { crate::chime_string_free(ptr) };
+        assert!(!raw.contains("sk-secret-key"));
+        let value: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(value["ok"], false);
+        assert!(value["config"].is_null());
+        assert_eq!(value["text"], "");
+        assert!(
+            value["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("格式错误"))
+        );
+    }
+
+    #[test]
+    fn save_config_writes_0600_and_preserves_original_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nested/deep/llm.toml");
+        let c_path = CString::new(path.to_string_lossy().into_owned()).expect("c path");
+        let config_json = CString::new(
+            r#"{"enabled":true,"base_url":"http://127.0.0.1:8117/v1","api_key":"sk-saved-key","model":"saved-model","temperature":0.3,"max_tokens":512,"timeout_ms":15000}"#,
+        )
+        .expect("json");
+        let value =
+            call_json(unsafe { chime_llm_save_config_json(config_json.as_ptr(), c_path.as_ptr()) });
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["text"], "saved");
+        assert!(value["error"].is_null());
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let loaded = call_json(unsafe { chime_llm_config_json(c_path.as_ptr()) });
+        assert_eq!(loaded["ok"], true);
+        assert_eq!(loaded["config"]["api_key"], "sk-saved-key");
+        assert_eq!(loaded["config"]["model"], "saved-model");
+        let original_toml = std::fs::read_to_string(&path).expect("read");
+
+        let invalid_json = CString::new(
+            r#"{"enabled":true,"base_url":"not-a-url","api_key":"sk-new-key","model":"m","temperature":0.3,"max_tokens":512,"timeout_ms":15000}"#,
+        )
+        .expect("json");
+        let value = call_json(unsafe {
+            chime_llm_save_config_json(invalid_json.as_ptr(), c_path.as_ptr())
+        });
+        assert_eq!(value["ok"], false);
+        let error = value["error"].as_str().expect("error");
+        assert!(error.contains("base_url"));
+        assert!(!error.contains("sk-new-key"));
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), original_toml);
+
+        let malformed = CString::new("{not json").expect("json");
+        let value =
+            call_json(unsafe { chime_llm_save_config_json(malformed.as_ptr(), c_path.as_ptr()) });
+        assert_eq!(value["ok"], false);
+        assert!(
+            value["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("格式错误"))
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), original_toml);
+
+        let parent = path.parent().expect("parent");
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod read-only");
+        let new_json = CString::new(
+            r#"{"enabled":true,"base_url":"http://127.0.0.1:9999/v1","api_key":"sk-other-key","model":"other-model","temperature":0.3,"max_tokens":512,"timeout_ms":15000}"#,
+        )
+        .expect("json");
+        let value =
+            call_json(unsafe { chime_llm_save_config_json(new_json.as_ptr(), c_path.as_ptr()) });
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod restore");
+        assert_eq!(value["ok"], false);
+        assert!(value["error"].as_str().is_some_and(|e| e.contains("保存")));
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), original_toml);
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    fn apply_once(
+        task: &str,
+        text: &str,
+        instruction: Option<&str>,
+        response: &'static str,
+    ) -> serde_json::Value {
+        let (base_url, server) = mock_chat_server(response);
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-test\"\n"
+        ));
+        let c_task = CString::new(task).expect("task");
+        let c_text = CString::new(text).expect("text");
+        let c_instruction = instruction.map(|value| CString::new(value).expect("instruction"));
+        let instruction_ptr = c_instruction
+            .as_ref()
+            .map_or(std::ptr::null(), |value| value.as_ptr());
+        let ptr = unsafe {
+            chime_llm_apply(
+                c_task.as_ptr(),
+                c_text.as_ptr(),
+                instruction_ptr,
+                c_path.as_ptr(),
+            )
+        };
+        server.join().expect("join");
+        call_json(ptr)
+    }
+
+    #[test]
+    fn apply_supports_all_tasks_and_rejects_invalid_inputs() {
+        let value = apply_once(
+            "polish",
+            "原文",
+            None,
+            r#"{"choices":[{"message":{"content":"润色结果"}}]}"#,
+        );
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["text"], "润色结果");
+        assert!(value["error"].is_null());
+
+        let value = apply_once(
+            "rewrite",
+            "原文",
+            Some("更正式"),
+            r#"{"choices":[{"message":{"content":"改写结果"}}]}"#,
+        );
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["text"], "改写结果");
+
+        let value = apply_once(
+            "translate",
+            "Hello world",
+            None,
+            r#"{"choices":[{"message":{"content":"你好世界"}}]}"#,
+        );
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["text"], "你好世界");
+
+        let value = apply_once(
+            "summarize",
+            "一段很长的原文",
+            None,
+            r#"{"choices":[{"message":{"content":"精简摘要"}}]}"#,
+        );
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["text"], "精简摘要");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing.toml");
+        let c_path = CString::new(missing.to_string_lossy().into_owned()).expect("c path");
+        let task = CString::new("unknown").expect("task");
+        let text = CString::new("原文").expect("text");
+        let value = call_json(unsafe {
+            chime_llm_apply(
+                task.as_ptr(),
+                text.as_ptr(),
+                std::ptr::null(),
+                c_path.as_ptr(),
+            )
+        });
+        assert_eq!(value["ok"], false);
+        assert!(
+            value["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("不支持的任务"))
+        );
+
+        let value = call_json(unsafe {
+            chime_llm_apply(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        });
+        assert_eq!(value["ok"], false);
+        assert!(value["error"].as_str().is_some_and(|e| e.contains("任务")));
+
+        let task = CString::new("summarize").expect("task");
+        let value = call_json(unsafe {
+            chime_llm_apply(
+                task.as_ptr(),
+                CString::new(" ").expect("text").as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        });
+        assert_eq!(value["ok"], false);
+        assert!(value["error"].as_str().is_some_and(|e| e.contains("总结")));
     }
 }

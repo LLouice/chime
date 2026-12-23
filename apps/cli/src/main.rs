@@ -24,7 +24,7 @@ use chime_lexicon::{
     CompiledDict, CompiledDictBuilder, Lexicon, build_comprehensive_lexicon, parse_bdict_bytes,
     parse_rime_dict_yaml, parse_scel_bytes, parse_tsv_dict,
 };
-use chime_llm::{LlmClient, LlmConfig};
+use chime_llm::{LlmClient, LlmConfig, LlmTask};
 use chime_neural::{AsyncRerankHandle, LoraMountSpec, LoraRouting, TinyModelBuilder};
 use chime_phonetics::ShuangpinScheme;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -219,10 +219,10 @@ enum Commands {
         /// Output neural model directory.
         out_dir: PathBuf,
     },
-    /// Call an OpenAI-compatible remote LLM for selected-text rewrite, polish, or pinyin
-    /// conversion.
+    /// Call an OpenAI-compatible remote LLM for selected-text rewrite, polish, translate,
+    /// summarize, or pinyin conversion.
     Llm {
-        /// LLM operation (`rewrite`, `polish`, or `convert-pinyin`).
+        /// LLM operation (`rewrite`, `polish`, `translate`, `summarize`, or `convert-pinyin`).
         #[command(subcommand)]
         action: LlmAction,
     },
@@ -475,6 +475,9 @@ enum LlmAction {
         /// Explicit `llm.toml` path (defaults to `~/Library/Application Support/Chime/llm.toml`).
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Stream the response via SSE and print deltas as they arrive.
+        #[arg(long)]
+        stream: bool,
     },
     /// Polish selected text with Chime's default instruction.
     Polish {
@@ -484,6 +487,39 @@ enum LlmAction {
         /// Explicit `llm.toml` path (defaults to `~/Library/Application Support/Chime/llm.toml`).
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Stream the response via SSE and print deltas as they arrive.
+        #[arg(long)]
+        stream: bool,
+    },
+    /// Translate selected text (CJK text into English, otherwise into Chinese).
+    Translate {
+        /// Text to translate.
+        #[arg(long)]
+        text: String,
+        /// Optional translation instruction overriding the automatic direction.
+        #[arg(long, default_value = "")]
+        instruction: String,
+        /// Explicit `llm.toml` path (defaults to `~/Library/Application Support/Chime/llm.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Stream the response via SSE and print deltas as they arrive.
+        #[arg(long)]
+        stream: bool,
+    },
+    /// Summarize selected text concisely.
+    Summarize {
+        /// Text to summarize.
+        #[arg(long)]
+        text: String,
+        /// Optional summarization instruction overriding the default style.
+        #[arg(long, default_value = "")]
+        instruction: String,
+        /// Explicit `llm.toml` path (defaults to `~/Library/Application Support/Chime/llm.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Stream the response via SSE and print deltas as they arrive.
+        #[arg(long)]
+        stream: bool,
     },
     /// Convert a whole-sentence pinyin buffer into natural Chinese.
     ConvertPinyin {
@@ -509,21 +545,86 @@ fn llm_client(config: Option<PathBuf>) -> Result<LlmClient> {
     LlmClient::new(cfg).with_context(|| format!("invalid LLM config in {}", path.display()))
 }
 
-fn run_llm_action(action: LlmAction) -> Result<String> {
+fn run_llm_action(action: LlmAction, out: &mut impl Write) -> Result<()> {
     match action {
         LlmAction::Rewrite {
             text,
             instruction,
             config,
-        } => llm_client(config)?
-            .rewrite(&text, &instruction, &[])
-            .context("LLM rewrite failed"),
-        LlmAction::Polish { text, config } => llm_client(config)?
-            .polish(&text)
-            .context("LLM polish failed"),
-        LlmAction::ConvertPinyin { text, config } => llm_client(config)?
-            .convert_pinyin(&text)
-            .context("LLM pinyin conversion failed"),
+            stream,
+        } => {
+            let client = llm_client(config)?;
+            let instruction = (!instruction.trim().is_empty()).then_some(instruction.as_str());
+            run_llm_task(&client, LlmTask::Rewrite, &text, instruction, stream, out)
+        }
+        LlmAction::Polish {
+            text,
+            config,
+            stream,
+        } => {
+            let client = llm_client(config)?;
+            run_llm_task(&client, LlmTask::Polish, &text, None, stream, out)
+        }
+        LlmAction::Translate {
+            text,
+            instruction,
+            config,
+            stream,
+        } => {
+            let client = llm_client(config)?;
+            let instruction = (!instruction.trim().is_empty()).then_some(instruction.as_str());
+            run_llm_task(&client, LlmTask::Translate, &text, instruction, stream, out)
+        }
+        LlmAction::Summarize {
+            text,
+            instruction,
+            config,
+            stream,
+        } => {
+            let client = llm_client(config)?;
+            let instruction = (!instruction.trim().is_empty()).then_some(instruction.as_str());
+            run_llm_task(&client, LlmTask::Summarize, &text, instruction, stream, out)
+        }
+        LlmAction::ConvertPinyin { text, config } => {
+            let output = llm_client(config)?
+                .convert_pinyin(&text)
+                .context("LLM pinyin conversion failed")?;
+            writeln!(out, "{output}")?;
+            Ok(())
+        }
+    }
+}
+
+fn run_llm_task(
+    client: &LlmClient,
+    task: LlmTask,
+    text: &str,
+    instruction: Option<&str>,
+    stream: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    if stream {
+        let mut write_error = None;
+        let result = client.run_task_stream(task, text, instruction, |delta| {
+            if let Err(err) = out.write_all(delta.as_bytes()).and_then(|()| out.flush()) {
+                write_error = Some(err);
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(err) = write_error {
+            return Err(err.into());
+        }
+        result.with_context(|| format!("LLM {} failed", task.as_str()))?;
+        writeln!(out)?;
+        Ok(())
+    } else {
+        let output = client
+            .run_task(task, text, instruction)
+            .with_context(|| format!("LLM {} failed", task.as_str()))?;
+        writeln!(out, "{output}")?;
+        Ok(())
     }
 }
 
@@ -579,8 +680,7 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Llm { action } => {
-            let output = run_llm_action(action)?;
-            writeln!(stdout, "{output}")?;
+            run_llm_action(action, &mut stdout)?;
         }
         Commands::Decode {
             input,

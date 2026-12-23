@@ -14,6 +14,7 @@ public final class ChimeSettingsWindowController {
     private init() {}
 
     public func showWindow() {
+        LLMSettingsStore.shared.load()
         if let existing = window {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -128,6 +129,7 @@ struct ChimeSettingsView: View {
     @ObservedObject private var voiceModels = VoiceModelManager.shared
     @ObservedObject private var cloudSync = CloudSyncManager.shared
     @ObservedObject private var rewriteManager = RewriteManager.shared
+    @ObservedObject private var llmSettings = LLMSettingsStore.shared
 
     var body: some View {
         VStack(spacing: 0) {
@@ -167,6 +169,7 @@ struct ChimeSettingsView: View {
             micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
             voiceModels.refresh()
             updater.ensureManifestLoadedQuietly()
+            llmSettings.load()
         }
         .onChange(of: config) { _, newValue in
             ChimeEngineBridge.shared.setConfig(newValue)
@@ -593,6 +596,63 @@ struct ChimeSettingsView: View {
                             ? "已挂载本地 4-bit MLX 重排器"
                             : (config.tier2_enabled ? "已开启（等待有效模型目录）" : "未启用")
                     )
+                }
+            }
+
+            Section("AI 润色与远程 LLM（llm.toml）") {
+                Toggle(
+                    "启用远程 AI（选中文本润色 / 翻译 / 摘要 / 整句拼音转换）",
+                    isOn: $llmSettings.config.enabled
+                )
+
+                LabeledContent("Base URL") {
+                    TextField("http://127.0.0.1:8117/v1", text: $llmSettings.config.base_url)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                LabeledContent("模型 ID") {
+                    TextField("group/deepseek-flash-a100", text: $llmSettings.config.model)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                LabeledContent("API Key") {
+                    SecureField("sk-…", text: $llmSettings.config.api_key)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                LabeledContent("网络超时 (ms)") {
+                    TextField("15000", value: $llmSettings.config.timeout_ms, format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 120)
+                }
+
+                HStack(spacing: 10) {
+                    Button(llmSettings.isSaving ? "保存中…" : "保存 AI 配置") {
+                        llmSettings.save()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(llmSettings.isSaving || llmSettings.isLoading)
+
+                    Button("重新载入") {
+                        llmSettings.load(showReloadMessage: true)
+                    }
+                    .disabled(llmSettings.isSaving || llmSettings.isLoading)
+
+                    if llmSettings.isLoading || llmSettings.isSaving {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Spacer()
+                }
+
+                Text("配置独立保存在 ~/Library/Application Support/Chime/llm.toml（权限 0600），不修改 Chime 原生 config.toml；API Key 仅用于本地请求，不会写入日志。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if let msg = llmSettings.statusMessage {
+                    Text(msg)
+                        .font(.caption)
+                        .foregroundStyle(llmSettings.statusIsError ? .orange : .secondary)
                 }
             }
 
