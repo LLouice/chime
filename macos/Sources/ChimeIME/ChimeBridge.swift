@@ -74,6 +74,12 @@ public struct ChimeResponse: Decodable, Sendable, Equatable {
     public let handled: Bool
     public let committed_text: String
     public let preedit_text: String
+    /// Full-pinyin representation of the active composition (segmented preedit for Full Pinyin,
+    /// best-effort restored full pinyin for Shuangpin). Older engine payloads omit this field.
+    public let pinyin_text: String
+    /// False while a Shuangpin composition ends with an odd incomplete key (no full pinyin yet);
+    /// Full Pinyin, code-switch, and empty states are complete. Older payloads default to true.
+    public let pinyin_complete: Bool
     public let candidates: [ChimeCandidate]
     public let highlighted_index: Int
     public let page_index: Int
@@ -93,6 +99,8 @@ public struct ChimeResponse: Decodable, Sendable, Equatable {
         case handled
         case committed_text
         case preedit_text
+        case pinyin_text
+        case pinyin_complete
         case candidates
         case highlighted_index
         case page_index
@@ -113,6 +121,8 @@ public struct ChimeResponse: Decodable, Sendable, Equatable {
         handled: Bool,
         committed_text: String,
         preedit_text: String,
+        pinyin_text: String = "",
+        pinyin_complete: Bool = true,
         candidates: [ChimeCandidate],
         highlighted_index: Int,
         page_index: Int,
@@ -131,6 +141,8 @@ public struct ChimeResponse: Decodable, Sendable, Equatable {
         self.handled = handled
         self.committed_text = committed_text
         self.preedit_text = preedit_text
+        self.pinyin_text = pinyin_text
+        self.pinyin_complete = pinyin_complete
         self.candidates = candidates
         self.highlighted_index = highlighted_index
         self.page_index = page_index
@@ -152,6 +164,8 @@ public struct ChimeResponse: Decodable, Sendable, Equatable {
         self.handled = try c.decode(Bool.self, forKey: .handled)
         self.committed_text = try c.decode(String.self, forKey: .committed_text)
         self.preedit_text = try c.decode(String.self, forKey: .preedit_text)
+        self.pinyin_text = try c.decodeIfPresent(String.self, forKey: .pinyin_text) ?? ""
+        self.pinyin_complete = try c.decodeIfPresent(Bool.self, forKey: .pinyin_complete) ?? true
         self.candidates = try c.decode([ChimeCandidate].self, forKey: .candidates)
         self.highlighted_index = try c.decode(Int.self, forKey: .highlighted_index)
         self.page_index = try c.decode(Int.self, forKey: .page_index)
@@ -166,6 +180,12 @@ public struct ChimeResponse: Decodable, Sendable, Equatable {
         self.replace_prev_chars = (try? c.decode(Int.self, forKey: .replace_prev_chars)) ?? 0
         self.toast_override = (try? c.decode(String.self, forKey: .toast_override)) ?? ""
         self.generation_id = try c.decode(UInt64.self, forKey: .generation_id)
+    }
+
+    /// Full-pinyin composition input for AI conversion, falling back to the raw display preedit
+    /// when an older engine payload does not provide `pinyin_text`.
+    public var effectivePinyinText: String {
+        pinyin_text.isEmpty ? preedit_text : pinyin_text
     }
 
     public static let unhandled = ChimeResponse(
@@ -1776,9 +1796,11 @@ public final class ChimeEngineBridge {
             CandidatePanel.shared.update(response: resp, caretRect: slot.lastCaretRect)
         }
         AIWholeSentenceController.shared.handleCoreResponse(
-            preedit: resp.preedit_text,
+            preedit: resp.effectivePinyinText,
+            rawPreedit: resp.preedit_text,
             controllerKey: controllerKey,
-            client: client
+            client: client,
+            pinyinComplete: resp.pinyin_complete
         )
     }
 

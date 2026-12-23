@@ -33,14 +33,12 @@ enum AIWholeSentencePolicy {
         preedit: String,
         config: LLMConfigDTO,
         isLoaded: Bool,
-        isFullPinyinScheme: Bool,
         isInlineEnglish: Bool,
         secureInput: Bool,
-        hasMarkedPreedit: Bool
+        hasMarkedPreedit: Bool,
+        pinyinComplete: Bool = true
     ) -> Bool {
-        guard isLoaded, config.enabled, config.auto_pinyin, isFullPinyinScheme else {
-            return false
-        }
+        guard isLoaded, config.enabled, config.auto_pinyin, pinyinComplete else { return false }
         guard LLMConfigValidator.validationError(for: config) == nil else { return false }
         guard !secureInput, !isInlineEnglish, hasMarkedPreedit else { return false }
         let trimmed = preedit.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -57,13 +55,21 @@ enum AIWholeSentencePolicy {
     static func coreResponseAction(
         preedit: String,
         activeSessionPreedit: String?,
+        rawPreedit: String = "",
+        activeSessionRawPreedit: String? = nil,
         controllerMatches: Bool,
         phase: AIWholeSentenceTracker.Phase,
-        gatesPass: Bool
+        gatesPass: Bool,
+        pinyinComplete: Bool = true,
+        activeSessionComplete: Bool = true
     ) -> AIWholeSentenceCoreResponseAction {
         let trimmed = preedit.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, gatesPass else { return .clear }
-        if controllerMatches, activeSessionPreedit == preedit,
+        guard !trimmed.isEmpty, gatesPass, pinyinComplete, activeSessionComplete else {
+            return .clear
+        }
+        let effectiveRaw = rawPreedit.isEmpty ? preedit : rawPreedit
+        let activeRaw = activeSessionRawPreedit ?? activeSessionPreedit ?? ""
+        if controllerMatches, activeSessionPreedit == preedit, activeRaw == effectiveRaw,
             phase == .debouncing || phase == .requesting || phase == .suggested
         {
             return .keep
@@ -141,9 +147,17 @@ enum AIWholeSentencePolicy {
     static func sanitizeContext(
         _ raw: String,
         preedit: String,
+        rawPreedit: String = "",
         maxCharacters: Int = maxContextCharacters
     ) -> String {
-        let stripped = stripTrailingPreedit(from: raw, preedit: preedit)
+        // Strip the client's actual marked text (raw Shuangpin keys) first: full pinyin can be
+        // shorter for zero-initial single-letter syllables (raw `aa` -> full `a`), so stripping
+        // full first could leave a stray raw tail that the full needle can never match again.
+        let rawNeedle = rawPreedit.isEmpty ? preedit : rawPreedit
+        var stripped = stripTrailingPreedit(from: raw, preedit: rawNeedle)
+        if stripped == raw, rawNeedle != preedit, !preedit.isEmpty {
+            stripped = stripTrailingPreedit(from: raw, preedit: preedit)
+        }
         let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
         guard maxCharacters > 0, trimmed.count > maxCharacters else { return trimmed }
         return String(trimmed.suffix(maxCharacters))
@@ -404,7 +418,12 @@ public final class AIWholeSentenceController {
 
     private struct ActiveSession {
         let generation: UInt64
+        /// Full pinyin sent to the LLM and used for eligibility/word-count gates.
         let preedit: String
+        /// Raw/client preedit displayed as marked text (Shuangpin keys for non-Full schemes).
+        let rawPreedit: String
+        /// False while Shuangpin has an odd trailing incomplete key (no request).
+        let pinyinComplete: Bool
         let controllerKey: ObjectIdentifier
         let client: IMKTextInput
     }
@@ -427,12 +446,25 @@ public final class AIWholeSentenceController {
     /// Called after each keystroke with the core's current preedit. Resets the debounce, cancels
     /// any in-flight request, clears the old suggestion, and schedules a request only when all
     /// feature/threshold/composition gates pass.
-    public func schedule(preedit: String, controllerKey: ObjectIdentifier, client: IMKTextInput) {
-        guard isEligible(preedit: preedit, controllerKey: controllerKey) else {
+    public func schedule(
+        preedit: String,
+        rawPreedit: String = "",
+        controllerKey: ObjectIdentifier,
+        client: IMKTextInput,
+        pinyinComplete: Bool = true
+    ) {
+        guard
+            isEligible(
+                preedit: preedit,
+                controllerKey: controllerKey,
+                pinyinComplete: pinyinComplete
+            )
+        else {
             clear()
             return
         }
         let delayMs = LLMSettingsStore.shared.config.auto_pinyin_delay_ms
+        let effectiveRaw = rawPreedit.isEmpty ? preedit : rawPreedit
 
         debounceTask?.cancel()
         debounceTask = nil
@@ -444,6 +476,8 @@ public final class AIWholeSentenceController {
         activeSession = ActiveSession(
             generation: generation,
             preedit: preedit,
+            rawPreedit: effectiveRaw,
+            pinyinComplete: pinyinComplete,
             controllerKey: controllerKey,
             client: client
         )
@@ -463,16 +497,26 @@ public final class AIWholeSentenceController {
     /// restarting the debounce/LLM request when the composition preedit is unchanged.
     public func handleCoreResponse(
         preedit: String,
+        rawPreedit: String = "",
         controllerKey: ObjectIdentifier,
-        client: IMKTextInput
+        client: IMKTextInput,
+        pinyinComplete: Bool = true
     ) {
-        let gatesPass = isEligible(preedit: preedit, controllerKey: controllerKey)
+        let gatesPass = isEligible(
+            preedit: preedit,
+            controllerKey: controllerKey,
+            pinyinComplete: pinyinComplete
+        )
         let action = AIWholeSentencePolicy.coreResponseAction(
             preedit: preedit,
             activeSessionPreedit: activeSession?.preedit,
+            rawPreedit: rawPreedit,
+            activeSessionRawPreedit: activeSession?.rawPreedit,
             controllerMatches: activeSession?.controllerKey == controllerKey,
             phase: tracker.phase,
-            gatesPass: gatesPass
+            gatesPass: gatesPass,
+            pinyinComplete: pinyinComplete,
+            activeSessionComplete: activeSession?.pinyinComplete ?? true
         )
         switch action {
         case .keep:
@@ -481,7 +525,13 @@ public final class AIWholeSentenceController {
             clear()
         case .reschedule:
             clear()
-            schedule(preedit: preedit, controllerKey: controllerKey, client: client)
+            schedule(
+                preedit: preedit,
+                rawPreedit: rawPreedit,
+                controllerKey: controllerKey,
+                client: client,
+                pinyinComplete: pinyinComplete
+            )
         }
     }
 
@@ -520,7 +570,11 @@ public final class AIWholeSentenceController {
         }
         guard ChimeEngineBridge.shared.hadMarkedPreedit(for: controllerKey),
             CandidatePanel.shared.isVisible,
-            isEligible(preedit: session.preedit, controllerKey: controllerKey),
+            isEligible(
+                preedit: session.preedit,
+                controllerKey: controllerKey,
+                pinyinComplete: session.pinyinComplete
+            ),
             let consumed = tracker.consumeForAccept()
         else {
             clear()
@@ -566,19 +620,29 @@ public final class AIWholeSentenceController {
         else {
             return
         }
-        guard isEligible(preedit: session.preedit, controllerKey: session.controllerKey),
+        guard
+            isEligible(
+                preedit: session.preedit,
+                controllerKey: session.controllerKey,
+                pinyinComplete: session.pinyinComplete
+            ),
             tracker.beginRequest(generation: generation)
         else {
             clear()
             return
         }
         let rawLeft = ChimeSafeIMK.safeReadSurroundingContext(of: session.client)?.left ?? ""
-        let context = AIWholeSentencePolicy.sanitizeContext(rawLeft, preedit: session.preedit)
+        let context = AIWholeSentencePolicy.sanitizeContext(
+            rawLeft,
+            preedit: session.preedit,
+            rawPreedit: session.rawPreedit
+        )
         startStream(session: session, generation: generation, context: context)
     }
 
     private func startStream(session: ActiveSession, generation: UInt64, context: String) {
         let preedit = session.preedit
+        let rawPreedit = session.rawPreedit
         let callbackContext = AIWholeSentenceCallbackContext { event in
             guard event.isFinal else { return }
             DispatchQueue.main.async {
@@ -586,7 +650,8 @@ public final class AIWholeSentenceController {
                     AIWholeSentenceController.shared.handleStreamEvent(
                         event,
                         generation: generation,
-                        preedit: preedit
+                        preedit: preedit,
+                        rawPreedit: rawPreedit
                     )
                 }
             }
@@ -621,11 +686,13 @@ public final class AIWholeSentenceController {
     private func handleStreamEvent(
         _ event: AIWholeSentenceStreamEvent,
         generation: UInt64,
-        preedit: String
+        preedit: String,
+        rawPreedit: String
     ) {
         guard let session = activeSession,
             session.generation == generation,
             session.preedit == preedit,
+            session.rawPreedit == rawPreedit,
             tracker.generation == generation,
             event.isFinal
         else {
@@ -646,7 +713,11 @@ public final class AIWholeSentenceController {
         case .suggested(let text):
             requestIDForDeinit = 0
             guard CandidatePanel.shared.isVisible,
-                isEligible(preedit: session.preedit, controllerKey: session.controllerKey)
+                isEligible(
+                    preedit: session.preedit,
+                    controllerKey: session.controllerKey,
+                    pinyinComplete: session.pinyinComplete
+                )
             else {
                 clear()
                 return
@@ -658,19 +729,22 @@ public final class AIWholeSentenceController {
         }
     }
 
-    private func isEligible(preedit: String, controllerKey: ObjectIdentifier) -> Bool {
+    private func isEligible(
+        preedit: String,
+        controllerKey: ObjectIdentifier,
+        pinyinComplete: Bool = true
+    ) -> Bool {
         let config = LLMSettingsStore.shared.config
         return AIWholeSentencePolicy.shouldSchedule(
             preedit: preedit,
             config: config,
             isLoaded: LLMSettingsStore.shared.isLoaded,
-            isFullPinyinScheme: ChimeEngineBridge.shared.currentConfig.scheme.lowercased()
-                == "full",
             isInlineEnglish: ChimeEngineBridge.shared.isInlineEnglish(
                 controllerKey: controllerKey),
             secureInput: IsSecureEventInputEnabled(),
             hasMarkedPreedit: ChimeEngineBridge.shared.hadMarkedPreedit(
-                for: controllerKey)
+                for: controllerKey),
+            pinyinComplete: pinyinComplete
         )
     }
 

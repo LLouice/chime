@@ -721,9 +721,11 @@ public final class ChimeInputController: IMKInputController {
 
         MainActor.assumeIsolated {
             AIWholeSentenceController.shared.handleCoreResponse(
-                preedit: resp.preedit_text,
+                preedit: resp.effectivePinyinText,
+                rawPreedit: resp.preedit_text,
                 controllerKey: key,
-                client: unsafeClient
+                client: unsafeClient,
+                pinyinComplete: resp.pinyin_complete
             )
         }
         return resp.handled

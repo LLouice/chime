@@ -1739,3 +1739,219 @@ fn test_issue71_import_external_asset_handles_encodings_formats_and_chimesync() 
     std::fs::write(&bad_sync, "{not valid json").unwrap();
     assert!(engine.import_external_asset(&bad_sync).is_err());
 }
+
+#[test]
+fn test_full_pinyin_for_ai_matches_formatted_preedit_and_scheme_expansions() {
+    for raw in ["ni'hao", "nihao"] {
+        assert_eq!(
+            full_pinyin_for_ai(raw, ShuangpinScheme::Full),
+            chime_phonetics::format_segmented_preedit(raw, ShuangpinScheme::Full)
+        );
+        assert_eq!(
+            full_pinyin_and_complete_for_ai(raw, ShuangpinScheme::Full),
+            (
+                chime_phonetics::format_segmented_preedit(raw, ShuangpinScheme::Full),
+                true
+            )
+        );
+    }
+    assert_eq!(
+        full_pinyin_for_ai("ni'hao", ShuangpinScheme::Full),
+        "ni'hao"
+    );
+    assert_eq!(full_pinyin_for_ai("nihao", ShuangpinScheme::Full), "ni'hao");
+    for scheme in [
+        ShuangpinScheme::Full,
+        ShuangpinScheme::Xiaohe,
+        ShuangpinScheme::Ziranma,
+        ShuangpinScheme::Microsoft,
+    ] {
+        assert_eq!(full_pinyin_for_ai("", scheme), "");
+        assert_eq!(
+            full_pinyin_and_complete_for_ai("", scheme),
+            (String::new(), true)
+        );
+    }
+
+    // Known Xiaohe / Ziranma / Microsoft pairs use canonical full pinyin.
+    assert_eq!(
+        full_pinyin_and_complete_for_ai("ul", ShuangpinScheme::Xiaohe),
+        ("shuang".to_string(), true)
+    );
+    let xiaohe_first = expand_shuangpin_pair(ShuangpinScheme::Xiaohe, b'u', b'l');
+    assert_eq!(
+        full_pinyin_for_ai("ul", ShuangpinScheme::Xiaohe),
+        canonical_syllable(xiaohe_first[0])
+    );
+    assert_eq!(
+        full_pinyin_and_complete_for_ai("ud", ShuangpinScheme::Ziranma),
+        ("shuang".to_string(), true)
+    );
+    assert_eq!(
+        full_pinyin_and_complete_for_ai("j;", ShuangpinScheme::Microsoft),
+        ("jing".to_string(), true)
+    );
+
+    // `lo` is ambiguous with longer canonical `luo`; prefer the longer syllable.
+    for scheme in [
+        ShuangpinScheme::Xiaohe,
+        ShuangpinScheme::Ziranma,
+        ShuangpinScheme::Microsoft,
+    ] {
+        assert_eq!(
+            full_pinyin_and_complete_for_ai("lo", scheme),
+            ("luo".to_string(), true),
+            "{scheme:?}"
+        );
+    }
+    assert_eq!(
+        full_pinyin_and_complete_for_ai("loji", ShuangpinScheme::Xiaohe),
+        ("luo'ji".to_string(), true)
+    );
+
+    // Apostrophe boundaries and multi-syllable keys are preserved.
+    assert_eq!(
+        full_pinyin_and_complete_for_ai("ul'vs", ShuangpinScheme::Xiaohe),
+        ("shuang'zhong".to_string(), true)
+    );
+    assert_eq!(
+        full_pinyin_and_complete_for_ai("ulvs", ShuangpinScheme::Xiaohe),
+        ("shuang'zhong".to_string(), true)
+    );
+    assert_eq!(
+        full_pinyin_and_complete_for_ai("ul'pb", ShuangpinScheme::Xiaohe),
+        ("shuang'pin".to_string(), true)
+    );
+
+    // Odd trailing single keys are omitted and mark the raw buffer incomplete; complete segments
+    // still contribute their full pinyin.
+    assert_eq!(
+        full_pinyin_and_complete_for_ai("ulb", ShuangpinScheme::Xiaohe),
+        ("shuang".to_string(), false)
+    );
+    assert_eq!(
+        full_pinyin_and_complete_for_ai("ul'p", ShuangpinScheme::Xiaohe),
+        ("shuang".to_string(), false)
+    );
+    assert_eq!(
+        full_pinyin_and_complete_for_ai("p'ul", ShuangpinScheme::Xiaohe),
+        ("shuang".to_string(), false)
+    );
+
+    // Code-switch/English raw is preserved verbatim and stays complete.
+    assert_eq!(
+        full_pinyin_and_complete_for_ai("chrome", ShuangpinScheme::Xiaohe),
+        ("chrome".to_string(), true)
+    );
+    assert_eq!(
+        full_pinyin_and_complete_for_ai("useEffect", ShuangpinScheme::Xiaohe),
+        ("useEffect".to_string(), true)
+    );
+
+    // Invalid/non-ASCII input never panics and keeps original characters.
+    assert_eq!(
+        full_pinyin_and_complete_for_ai("!!", ShuangpinScheme::Xiaohe),
+        ("!!".to_string(), true)
+    );
+    assert_eq!(
+        full_pinyin_and_complete_for_ai("ul中", ShuangpinScheme::Xiaohe),
+        ("ul中".to_string(), true)
+    );
+}
+
+#[test]
+fn test_pinyin_text_partial_prefix_serialization_and_snapshot() {
+    assert_eq!(join_partial_pinyin("", "wo'men"), "wo'men");
+    assert_eq!(join_partial_pinyin("今天", ""), "今天");
+    assert_eq!(join_partial_pinyin("今天", "wo'men"), "今天 wo'men");
+    assert_eq!(join_partial_pinyin("", ""), "");
+
+    let resp = EngineResponse {
+        pinyin_text: "ni'hao".to_string(),
+        pinyin_complete: true,
+        ..EngineResponse::default()
+    };
+    let json = serde_json::to_value(&resp).unwrap();
+    assert_eq!(json["pinyin_text"], "ni'hao");
+    assert_eq!(json["pinyin_complete"], true);
+    let round: EngineResponse = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(round.pinyin_text, "ni'hao");
+    assert!(round.pinyin_complete);
+    let mut legacy_json = json;
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("pinyin_complete");
+    let legacy: EngineResponse = serde_json::from_value(legacy_json).unwrap();
+    assert!(!legacy.pinyin_complete);
+    assert_eq!(EngineResponse::default().pinyin_text, "");
+    assert_eq!(EngineResponse::default().pinyin_complete, false);
+
+    // Full scheme snapshots set pinyin_text to the formatted preedit and stay complete.
+    let mut engine = ChimeEngine::default();
+    let sid = engine.create_session("com.apple.TextEdit");
+    let mut last = EngineResponse::default();
+    for b in *b"nihao" {
+        last = engine.process_key(sid, key(b, 0), 100);
+    }
+    assert_eq!(last.pinyin_text, "ni'hao");
+    assert_eq!(last.pinyin_text, last.preedit_text);
+    assert!(last.pinyin_complete);
+
+    // Shuangpin snapshots reconstruct full pinyin from the active raw keys; an odd trailing key
+    // reports incomplete and is omitted while partial_prefix does not affect completeness.
+    let sp_cfg = ChimeConfig {
+        scheme: ShuangpinScheme::Xiaohe,
+        ..ChimeConfig::default()
+    };
+    let mut sp = ChimeEngine::new(sp_cfg.clone());
+    let sp_sid = sp.create_session("com.apple.TextEdit");
+    let mut sp_last = EngineResponse::default();
+    for b in *b"ul" {
+        sp_last = sp.process_key(sp_sid, key(b, 0), 100);
+    }
+    assert_eq!(sp_last.pinyin_text, "shuang");
+    assert!(sp_last.pinyin_complete);
+
+    let sp_idx = 0;
+    sp.sessions[sp_idx].raw_buffer = "ul'p".to_string();
+    let incomplete = sp.build_snapshot(sp_idx, true, String::new());
+    assert_eq!(incomplete.pinyin_text, "shuang");
+    assert!(!incomplete.pinyin_complete);
+    sp.sessions[sp_idx].partial_prefix = "双".to_string();
+    let incomplete_with_prefix = sp.build_snapshot(sp_idx, true, String::new());
+    assert_eq!(incomplete_with_prefix.pinyin_text, "双 shuang");
+    assert!(!incomplete_with_prefix.pinyin_complete);
+
+    let mut chrome_engine = ChimeEngine::new(sp_cfg);
+    let chrome_sid = chrome_engine.create_session("com.apple.TextEdit");
+    let mut chrome_last = EngineResponse::default();
+    for b in *b"chrome" {
+        chrome_last = chrome_engine.process_key(chrome_sid, key(b, 0), 100);
+    }
+    assert_eq!(chrome_last.pinyin_text, "chrome");
+    assert!(chrome_last.pinyin_complete);
+
+    // Partial prefix stitching in build_snapshot matches preedit_text composition.
+    let idx = 0;
+    engine.sessions[idx].partial_prefix = "今天".to_string();
+    engine.sessions[idx].raw_buffer = "women".to_string();
+    let snap = engine.build_snapshot(idx, true, String::new());
+    assert_eq!(snap.pinyin_text, "今天 wo'men");
+    assert_eq!(snap.preedit_text, "今天 wo'men");
+    assert!(snap.pinyin_complete);
+}
+
+#[test]
+fn test_punctuation_auto_commit_clears_pinyin_fields() {
+    let mut engine = ChimeEngine::default();
+    let sid = engine.create_session("md.obsidian");
+    for b in *b"nihao" {
+        let _ = engine.process_key(sid, key(b, 0), 100);
+    }
+    let resp = engine.process_key(sid, key(b',', 0x2B), 100);
+    assert_eq!(resp.committed_text, "你好，");
+    assert!(resp.preedit_text.is_empty());
+    assert!(resp.pinyin_text.is_empty());
+    assert!(resp.pinyin_complete);
+}

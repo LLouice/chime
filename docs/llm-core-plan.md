@@ -149,7 +149,7 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 
 ## 安装状态与回滚说明（2026-12-24；为解锁后真机验证覆盖）
 
-- 当前 `~/Library/Input Methods/Chime.app` 为最新 M1a+M1b+M2a 构建（2026-12-24 02:24:20 安装，二进制 SHA-256 `0cee556b…` 与 `dist/Chime.app` 一致，PID 33077 运行中）；当前输入源已切到 `app.tyrchen.inputmethod.Chime.Pinyin`。
+- 当前 `~/Library/Input Methods/Chime.app` 为最新 M1a+M1b+M2a+M2b1 构建（2026-12-24 02:39:27 安装，二进制 SHA-256 `2fdcf85d…` 与 `dist/Chime.app` 一致，PID 55740 运行中）；当前输入源已切到 `app.tyrchen.inputmethod.Chime.Pinyin`。
 - 覆盖原因：总体目标原要求不覆盖已安装 App，但为解锁后直接在真机验证 M1a（Option+Return 胶囊/流式）与 M1b（自动整句 Tab 上屏），经前序授权保留最新构建安装；官方 `v0.43.1` 与 M0 备份均在 `~/Library/Application Support/Chime/backups/`，可一键回滚：
   `ditto "$HOME/Library/Application Support/Chime/backups/Chime-v0.43.1-official-20261224.app" "$HOME/Library/Input Methods/Chime.app"`（重启 Chime 即可）。
 - 真实配置未改：`config.toml`（1484 bytes，mtime `2026-12-23 23:23:38`）与 `llm.toml`（0600，215 bytes，mtime `2026-12-24 01:18:19`，key 未打印）均未被本次构建/安装修改。
@@ -162,9 +162,16 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - 双盲 review（2 路）修复：Polish/Convert 丢弃排除说明、Translate/Summarize 默认指令被覆盖、备选计数错误态残留、非流式取消堆积、缓存命中长文滚到底、胶囊叠加等；验证：`cargo test -p chime-llm` 18、`cargo test -p chime-ffi --lib llm` 17、`swift test` 120（0 failures）、`cargo check/clippy/fmt`、`swift build`、`make swift-build` 通过。
 - 未覆盖：真机 diff 颜色/长文滚动/热键循环/按钮点击/真实 endpoint 备选请求待解锁补测；失败后旧备选可回退 UI、转换上下文、Keychain、多 provider、双拼自动候选仍待 M2 后续。
 
+## M2b1 实施结果（2026-12-24，observed；真机 UI 待补测）
+
+- Core：`EngineResponse` 新增 `pinyin_text`（Full=formatted preedit；Xiaohe/Ziranma/Microsoft best-effort 还原全拼；`partial_prefix` 拼接）与 `pinyin_complete`（双拼奇数尾键不完整）；`full_pinyin_for_ai` 复用 code-switch 判定保留 `chrome`/`useEffect` raw，完整按键对优先更长规范音节（`lo`→`luo`），奇数尾键不补全；Full 复用已有 segmented 结果避免重复计算；标点提交同步清字段。Core 56 tests 通过。
+- Swift：`ChimeResponse` 新增 `pinyin_text`/`pinyin_complete`（旧 JSON fallback `preedit_text`/true）；`AIWholeSentenceController` 移除 Full-only 门控，用 full pinyin 阈值/请求，保存 full+raw，`raw-first` context stripping（修零声母残留），generation/final/accept 同时校验 full/raw/complete；`ChimeInputController`/`ChimeBridge` 传入；设置文案改为“自动拼音最少全拼字母数”并加说明。Swift 123 tests / 0 failures。
+- 双盲 review（2 路）修复：`lo` 歧义选长音节、英文/代码误展开、奇数尾键误补全/提前触发、raw-first 上下文、测试语义失真；`cargo test -p chime-core` 56、`cargo test -p chime-llm` 18、`cargo test -p chime-ffi --lib llm` 17、`swift test` 123、core/FFI/clippy/fmt/check、`swift build`、`make swift-build` 均通过。
+- 已知边界：双拼全拼还原为 best-effort（歧义对取更长规范音节，无 apostrophe 时仍可能忽略引擎实际最短分词/简拼；未完成单键不触发）；锁屏无真机 Xiaohe/Ziranma/Microsoft 输入、pill/Tab/取消/上下文手测；转换上下文、Keychain、多 provider profile 仍待 M2 后续。
+
 ## 后续待办
 
-- 解锁后（最新 M2a bundle 已装）手测 M1a/M1b/M2a：选 Chime 输入源 → TextEdit 输入/撤销 → Option+Return 胶囊 → 2/3/4/5 任务流式预览 → Esc 取消 → 换一个/备选计数/动作热键循环 → diff 颜色/滚动/点击复制 → 点击外部/超时关闭 → 设置页完整字段保存/测试连接；拼音停顿出现「✨ AI 整句」→ Tab 采用 → Space/数字/方向键/鼠标点候选/切换应用/双拼/安全输入无回归。
-- M2 补双拼转全拼自动候选、真实认证宿主回归与性能优化。
-- M2 引入 Keychain、多 provider profile、双拼自动候选、润色风格/解释模式、个人记忆与更多识别能力；语音/多宿主深度打磨。
+- 解锁后（最新 M2b1 bundle 已装）手测 M1a/M1b/M2a/M2b1：选 Chime 输入源 → TextEdit 输入/撤销 → Option+Return 胶囊 → 2/3/4/5 任务流式预览 → Esc 取消 → 换一个/备选计数/动作热键循环 → diff 颜色/滚动/点击复制 → 点击外部/超时关闭 → 设置页完整字段保存/测试连接；拼音停顿出现「✨ AI 整句」→ Tab 采用 → Space/数字/方向键/鼠标点候选/切换应用/全拼与双拼/安全输入无回归。
+- M2 补真实认证宿主回归与性能优化。
+- M2 引入 Keychain、多 provider profile、润色风格/解释模式、个人记忆与更多识别能力；语音/多宿主深度打磨。
 - 引入更多识别/上下文能力，持续对标 UnimeType 产品特性。

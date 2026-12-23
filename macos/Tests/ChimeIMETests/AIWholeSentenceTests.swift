@@ -35,19 +35,19 @@ final class AIWholeSentenceTests: XCTestCase {
             preedit: String,
             configOverride: LLMConfigDTO? = nil,
             loaded: Bool = true,
-            fullScheme: Bool = true,
             inlineEnglish: Bool = false,
             secure: Bool = false,
-            marked: Bool = true
+            marked: Bool = true,
+            complete: Bool = true
         ) -> Bool {
             AIWholeSentencePolicy.shouldSchedule(
                 preedit: preedit,
                 config: configOverride ?? config,
                 isLoaded: loaded,
-                isFullPinyinScheme: fullScheme,
                 isInlineEnglish: inlineEnglish,
                 secureInput: secure,
-                hasMarkedPreedit: marked
+                hasMarkedPreedit: marked,
+                pinyinComplete: complete
             )
         }
 
@@ -59,10 +59,10 @@ final class AIWholeSentenceTests: XCTestCase {
         XCTAssertFalse(eligible(preedit: "   "))
         XCTAssertFalse(eligible(preedit: "你好"))
         XCTAssertFalse(eligible(preedit: "ni'ha", loaded: false))
-        XCTAssertFalse(eligible(preedit: "ni'ha", fullScheme: false))
         XCTAssertFalse(eligible(preedit: "ni'ha", inlineEnglish: true))
         XCTAssertFalse(eligible(preedit: "ni'ha", secure: true))
         XCTAssertFalse(eligible(preedit: "ni'ha", marked: false))
+        XCTAssertFalse(eligible(preedit: "ni'ha", complete: false))
 
         var disabled = config
         disabled.enabled = false
@@ -80,6 +80,112 @@ final class AIWholeSentenceTests: XCTestCase {
         var badDelay = config
         badDelay.auto_pinyin_delay_ms = 50
         XCTAssertFalse(eligible(preedit: "ni'ha", configOverride: badDelay))
+    }
+
+    func testShuangpinFullPinyinDrivesThresholds() {
+        var config = LLMConfigDTO.default
+        config.enabled = true
+        config.auto_pinyin = true
+        config.auto_pinyin_min_chars = 6
+        config.api_key = "test-key"
+
+        // Shuangpin raw keys (`ul'pb`, 4 letters) are shorter than the threshold, but the
+        // restored full pinyin (`shuang'pin`, 9 letters / 2 syllables) must trigger.
+        XCTAssertEqual(AIWholeSentencePolicy.normalizedLetterCount("shuang'pin"), 9)
+        XCTAssertEqual(AIWholeSentencePolicy.syllableCount("shuang'pin"), 2)
+        XCTAssertTrue(
+            AIWholeSentencePolicy.shouldSchedule(
+                preedit: "shuang'pin",
+                config: config,
+                isLoaded: true,
+                isInlineEnglish: false,
+                secureInput: false,
+                hasMarkedPreedit: true
+            )
+        )
+        // A single restored syllable still fails the >=2 syllable gate.
+        XCTAssertFalse(
+            AIWholeSentencePolicy.shouldSchedule(
+                preedit: "shuang",
+                config: config,
+                isLoaded: true,
+                isInlineEnglish: false,
+                secureInput: false,
+                hasMarkedPreedit: true
+            )
+        )
+
+        // Code-switch text (`chrome`) is complete but a single syllable, so it must not trigger.
+        XCTAssertEqual(AIWholeSentencePolicy.normalizedLetterCount("chrome"), 6)
+        XCTAssertEqual(AIWholeSentencePolicy.syllableCount("chrome"), 1)
+        XCTAssertFalse(
+            AIWholeSentencePolicy.shouldSchedule(
+                preedit: "chrome",
+                config: config,
+                isLoaded: true,
+                isInlineEnglish: false,
+                secureInput: false,
+                hasMarkedPreedit: true,
+                pinyinComplete: true
+            )
+        )
+
+        // Odd trailing Shuangpin keys (`ul'p` / `ulb`) are incomplete and must not trigger.
+        for (raw, full) in [("ul'p", "shuang'p"), ("ulb", "shuang'b")] {
+            let response = ChimeResponse(
+                handled: true,
+                committed_text: "",
+                preedit_text: raw,
+                pinyin_text: full,
+                pinyin_complete: false,
+                candidates: [],
+                highlighted_index: 0,
+                page_index: 0,
+                total_pages: 0,
+                inline_english_mode: false,
+                chinese_punctuation: true,
+                grid_expanded: false,
+                ghost_text: "",
+                candidate_layout: "horizontal",
+                generation_id: 9
+            )
+            XCTAssertEqual(response.effectivePinyinText, full)
+            XCTAssertFalse(response.pinyin_complete)
+            XCTAssertFalse(
+                AIWholeSentencePolicy.shouldSchedule(
+                    preedit: response.effectivePinyinText,
+                    config: config,
+                    isLoaded: true,
+                    isInlineEnglish: false,
+                    secureInput: false,
+                    hasMarkedPreedit: true,
+                    pinyinComplete: response.pinyin_complete
+                )
+            )
+        }
+        XCTAssertFalse(
+            AIWholeSentencePolicy.shouldSchedule(
+                preedit: "shuang'pin",
+                config: config,
+                isLoaded: true,
+                isInlineEnglish: false,
+                secureInput: false,
+                hasMarkedPreedit: true,
+                pinyinComplete: false
+            )
+        )
+        // Complete `ul'pb` reconstructs to `shuang'pin` and triggers.
+        XCTAssertTrue(
+            AIWholeSentencePolicy.shouldSchedule(
+                preedit: "shuang'pin",
+                config: config,
+                isLoaded: true,
+                isInlineEnglish: false,
+                secureInput: false,
+                hasMarkedPreedit: true,
+                pinyinComplete: true
+            )
+        )
     }
 
     // MARK: - Context stripping / sanitization (pure)
@@ -137,6 +243,89 @@ final class AIWholeSentenceTests: XCTestCase {
         XCTAssertEqual(sanitized.count, 240)
         XCTAssertEqual(
             AIWholeSentencePolicy.sanitizeContext(" 前文 ", preedit: "", maxCharacters: 0),
+            "前文"
+        )
+    }
+
+    func testSanitizeContextStripsRawFirstThenFullShuangpinPreedits() {
+        // Marked text displays raw Xiaohe keys: strip raw first.
+        XCTAssertEqual(
+            AIWholeSentencePolicy.sanitizeContext(
+                "前文 ul'pb",
+                preedit: "shuang'pin",
+                rawPreedit: "ul'pb"
+            ),
+            "前文"
+        )
+        // Marked text displays the restored full pinyin: strip full first.
+        XCTAssertEqual(
+            AIWholeSentencePolicy.sanitizeContext(
+                "前文 shuang'pin",
+                preedit: "shuang'pin",
+                rawPreedit: "ul'pb"
+            ),
+            "前文"
+        )
+        // Partial Chinese prefix is included in both full and raw preedit text.
+        XCTAssertEqual(
+            AIWholeSentencePolicy.sanitizeContext(
+                "前文你好 ul'pb",
+                preedit: "你好 shuang'pin",
+                rawPreedit: "你好 ul'pb"
+            ),
+            "前文"
+        )
+        XCTAssertEqual(
+            AIWholeSentencePolicy.sanitizeContext(
+                "前文你好 shuang'pin",
+                preedit: "你好 shuang'pin",
+                rawPreedit: "你好 ul'pb"
+            ),
+            "前文"
+        )
+        // Unrelated context remains intact.
+        XCTAssertEqual(
+            AIWholeSentencePolicy.sanitizeContext(
+                "前面 hello",
+                preedit: "shuang'pin",
+                rawPreedit: "ul'pb"
+            ),
+            "前面 hello"
+        )
+        // Zero-initial single-letter syllables: raw `aa` expands to full `a`, so raw must be
+        // stripped before full to avoid leaving a stray raw head (`前文a`).
+        XCTAssertEqual(
+            AIWholeSentencePolicy.sanitizeContext(
+                "前文aaniwota",
+                preedit: "a'ni'wo'ta",
+                rawPreedit: "aa'ni'wo'ta"
+            ),
+            "前文"
+        )
+        XCTAssertEqual(
+            AIWholeSentencePolicy.sanitizeContext(
+                "前文aa'ni'wo'ta",
+                preedit: "a'ni'wo'ta",
+                rawPreedit: "aa'ni'wo'ta"
+            ),
+            "前文"
+        )
+        // If the client displays the restored full pinyin, raw misses and full strips it.
+        XCTAssertEqual(
+            AIWholeSentencePolicy.sanitizeContext(
+                "前文a'ni'wo'ta",
+                preedit: "a'ni'wo'ta",
+                rawPreedit: "aa'ni'wo'ta"
+            ),
+            "前文"
+        )
+        // Partial-prefix composition with zero-initial raw keys.
+        XCTAssertEqual(
+            AIWholeSentencePolicy.sanitizeContext(
+                "前文你好 aa'ni'wo'ta",
+                preedit: "你好 a'ni'wo'ta",
+                rawPreedit: "你好 aa'ni'wo'ta"
+            ),
             "前文"
         )
     }
@@ -292,6 +481,143 @@ final class AIWholeSentenceTests: XCTestCase {
             ),
             .reschedule
         )
+        // Shuangpin full+raw both matching keeps the active request/suggestion.
+        XCTAssertEqual(
+            AIWholeSentencePolicy.coreResponseAction(
+                preedit: "shuang'pin",
+                activeSessionPreedit: "shuang'pin",
+                rawPreedit: "ul'pb",
+                activeSessionRawPreedit: "ul'pb",
+                controllerMatches: true,
+                phase: .requesting,
+                gatesPass: true
+            ),
+            .keep
+        )
+        // Xiaohe `jv` vs `ju` both reconstruct to full `ju`; raw marked-text change reschedules.
+        XCTAssertEqual(
+            AIWholeSentencePolicy.coreResponseAction(
+                preedit: "ju",
+                activeSessionPreedit: "ju",
+                rawPreedit: "ju",
+                activeSessionRawPreedit: "jv",
+                controllerMatches: true,
+                phase: .suggested,
+                gatesPass: true
+            ),
+            .reschedule
+        )
+        // Full pinyin changing reschedules even with unchanged raw keys.
+        XCTAssertEqual(
+            AIWholeSentencePolicy.coreResponseAction(
+                preedit: "shuang'pin",
+                activeSessionPreedit: "shuang",
+                rawPreedit: "ul'pb",
+                activeSessionRawPreedit: "ul'pb",
+                controllerMatches: true,
+                phase: .suggested,
+                gatesPass: true
+            ),
+            .reschedule
+        )
+        // Incomplete Shuangpin (odd trailing key) clears instead of keeping/rescheduling.
+        XCTAssertEqual(
+            AIWholeSentencePolicy.coreResponseAction(
+                preedit: "shuang'p",
+                activeSessionPreedit: "shuang'pin",
+                rawPreedit: "ul'p",
+                activeSessionRawPreedit: "ul'pb",
+                controllerMatches: true,
+                phase: .suggested,
+                gatesPass: true,
+                pinyinComplete: false,
+                activeSessionComplete: true
+            ),
+            .clear
+        )
+        XCTAssertEqual(
+            AIWholeSentencePolicy.coreResponseAction(
+                preedit: "ju",
+                activeSessionPreedit: "ju",
+                rawPreedit: "jv",
+                activeSessionRawPreedit: "jv",
+                controllerMatches: true,
+                phase: .requesting,
+                gatesPass: true,
+                pinyinComplete: true,
+                activeSessionComplete: false
+            ),
+            .clear
+        )
+    }
+
+    func testChimeResponsePinyinTextFallbackAndPreference() throws {
+        func decode(_ extra: String) throws -> ChimeResponse {
+            let json = """
+                {"handled":true,"committed_text":"","preedit_text":"ul'pb",\(extra)"candidates":[],"highlighted_index":0,"page_index":0,"total_pages":0,"inline_english_mode":false,"chinese_punctuation":true,"grid_expanded":false,"ghost_text":"","candidate_layout":"horizontal","generation_id":1}
+                """
+            return try JSONDecoder().decode(ChimeResponse.self, from: Data(json.utf8))
+        }
+
+        // Older engine payloads omit `pinyin_text`/`pinyin_complete`: fall back to raw preedit
+        // and treat the composition as complete.
+        let legacy = try decode("")
+        XCTAssertEqual(legacy.pinyin_text, "")
+        XCTAssertEqual(legacy.pinyin_complete, true)
+        XCTAssertEqual(legacy.preedit_text, "ul'pb")
+        XCTAssertEqual(legacy.effectivePinyinText, "ul'pb")
+
+        // New payloads prefer restored full pinyin and decode pinyin_complete explicitly.
+        let modern = try decode("\"pinyin_text\":\"shuang'pin\",")
+        XCTAssertEqual(modern.pinyin_text, "shuang'pin")
+        XCTAssertEqual(modern.pinyin_complete, true)
+        XCTAssertEqual(modern.preedit_text, "ul'pb")
+        XCTAssertEqual(modern.effectivePinyinText, "shuang'pin")
+
+        let incomplete = try decode(
+            "\"pinyin_text\":\"shuang'p\",\"pinyin_complete\":false,"
+        )
+        XCTAssertEqual(incomplete.pinyin_text, "shuang'p")
+        XCTAssertEqual(incomplete.pinyin_complete, false)
+        XCTAssertEqual(incomplete.effectivePinyinText, "shuang'p")
+
+        let explicit = ChimeResponse(
+            handled: true,
+            committed_text: "",
+            preedit_text: "ul'pb",
+            pinyin_text: "shuang'pin",
+            candidates: [],
+            highlighted_index: 0,
+            page_index: 0,
+            total_pages: 0,
+            inline_english_mode: false,
+            chinese_punctuation: true,
+            grid_expanded: false,
+            ghost_text: "",
+            candidate_layout: "horizontal",
+            generation_id: 2
+        )
+        XCTAssertEqual(explicit.effectivePinyinText, "shuang'pin")
+        XCTAssertEqual(explicit.pinyin_complete, true)
+
+        let explicitIncomplete = ChimeResponse(
+            handled: true,
+            committed_text: "",
+            preedit_text: "ul'p",
+            pinyin_text: "shuang'p",
+            pinyin_complete: false,
+            candidates: [],
+            highlighted_index: 0,
+            page_index: 0,
+            total_pages: 0,
+            inline_english_mode: false,
+            chinese_punctuation: true,
+            grid_expanded: false,
+            ghost_text: "",
+            candidate_layout: "horizontal",
+            generation_id: 3
+        )
+        XCTAssertEqual(explicitIncomplete.pinyin_complete, false)
     }
 
     // MARK: - Generation / cancellation state machine (pure)
@@ -524,6 +850,8 @@ final class AIWholeSentenceTests: XCTestCase {
     @MainActor
     private func makeResponse(
         preedit: String,
+        pinyinText: String = "",
+        pinyinComplete: Bool = true,
         candidates: [ChimeCandidate],
         ghost: String = ""
     ) -> ChimeResponse {
@@ -531,6 +859,8 @@ final class AIWholeSentenceTests: XCTestCase {
             handled: true,
             committed_text: "",
             preedit_text: preedit,
+            pinyin_text: pinyinText,
+            pinyin_complete: pinyinComplete,
             candidates: candidates,
             highlighted_index: 0,
             page_index: 0,

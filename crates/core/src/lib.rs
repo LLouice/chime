@@ -41,7 +41,10 @@ use chime_neural::{AsyncRerankHandle, LoraMountSpec, Tier2Config};
 pub use chime_neural::{
     AsyncWakeCallback, VoiceLmRescueClient, VoiceLmRescueRequest, VoiceLmRescueResult,
 };
-use chime_phonetics::{ShuangpinScheme, char_tone_mask_for_syllable, format_segmented_preedit};
+use chime_phonetics::{
+    CodeSwitchSignal, ShuangpinScheme, canonical_syllable, char_tone_mask_for_syllable,
+    classify_code_switch, expand_shuangpin_pair, format_segmented_preedit,
+};
 pub use chime_phonetics::{TouchKeyAlt, TouchKeyHint};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -102,6 +105,25 @@ pub struct EngineResponse {
     pub committed_text: String,
     /// Formatted inline marked preedit text (`今天 wo'men` or `ni'hao`).
     pub preedit_text: String,
+    /// Normalized full-pinyin text for automatic AI whole-sentence conversion.
+    ///
+    /// For the Full scheme this equals the formatted preedit; Shuangpin schemes best-effort
+    /// expand the current raw key buffer into full pinyin. When a partial prefix has been
+    /// selected, it is combined the same way as `preedit_text` (`partial_prefix fullpinyin`, or
+    /// the prefix only when no full pinyin remains).
+    #[serde(default)]
+    pub pinyin_text: String,
+    /// Whether the active Shuangpin raw key buffer consists entirely of complete key pairs for
+    /// automatic AI conversion.
+    ///
+    /// `true` for the Full scheme, empty raw buffers, and code-switch/English raw preserved as
+    /// `pinyin_text`; `false` when any Shuangpin `'`-separated segment has an odd trailing single
+    /// key (which is omitted from `pinyin_text`). `partial_prefix` never changes this flag. For an
+    /// empty raw snapshot this reports `true`; other non-composition responses keep the default
+    /// `false`. Older JSON payloads missing this field deserialize as `false` in Rust, while Swift
+    /// falls back to `true`.
+    #[serde(default)]
+    pub pinyin_complete: bool,
     /// Current page of ranked candidates for the non-activating `NSPanel`.
     pub candidates: Vec<Candidate>,
     /// Highlighted candidate index (`0..candidates.len()`) within the current page.
@@ -2278,6 +2300,8 @@ impl ChimeEngine {
                         .unwrap_or_default();
                 }
                 resp.preedit_text.clear();
+                resp.pinyin_text.clear();
+                resp.pinyin_complete = true;
                 resp.candidates.clear();
                 return resp;
             } else if !is_composing {
@@ -3708,6 +3732,19 @@ impl ChimeEngine {
         let highlighted_index = sel.saturating_sub(page_start);
 
         let segmented_raw = format_segmented_preedit(&sess.raw_buffer, self.config.scheme);
+        let (pinyin_text, pinyin_complete) = if self.config.scheme == ShuangpinScheme::Full {
+            (
+                join_partial_pinyin(&sess.partial_prefix, &segmented_raw),
+                true,
+            )
+        } else {
+            let (full_pinyin, complete) =
+                full_pinyin_and_complete_for_ai(&sess.raw_buffer, self.config.scheme);
+            (
+                join_partial_pinyin(&sess.partial_prefix, &full_pinyin),
+                complete,
+            )
+        };
         let preedit_text = if sess.partial_prefix.is_empty() {
             segmented_raw
         } else if segmented_raw.is_empty() {
@@ -3723,6 +3760,8 @@ impl ChimeEngine {
             handled,
             committed_text,
             preedit_text,
+            pinyin_text,
+            pinyin_complete,
             candidates: page_slice,
             highlighted_index,
             page_index,
@@ -4192,6 +4231,95 @@ impl ChimeEngine {
 
 fn is_cjk_hanzi(c: char) -> bool {
     ('\u{4E00}'..='\u{9FA5}').contains(&c)
+}
+
+/// Reconstructs best-effort full pinyin for automatic AI whole-sentence conversion.
+///
+/// The `Full` scheme delegates to [`format_segmented_preedit`] so it matches the visible preedit.
+/// Shuangpin schemes keep English/code raw input unchanged, split remaining input on `'`, expand
+/// each complete 2-key pair to its longest canonical syllable mapping, and omit any odd trailing
+/// single key (reported via the completeness flag). Pairs with no mapping keep their original
+/// characters, and output pieces are joined with `'`.
+#[must_use]
+pub fn full_pinyin_for_ai(raw: &str, scheme: ShuangpinScheme) -> String {
+    full_pinyin_and_complete_for_ai(raw, scheme).0
+}
+
+/// Reconstructs full pinyin and whether all Shuangpin raw keys formed complete 2-key pairs.
+///
+/// Empty raw buffers, the Full scheme, and code-switch/English raw preserved verbatim report
+/// `complete = true`. Any Shuangpin `'`-separated segment with an odd trailing single key reports
+/// `complete = false` and omits that incomplete key from the output.
+#[must_use]
+pub(crate) fn full_pinyin_and_complete_for_ai(
+    raw: &str,
+    scheme: ShuangpinScheme,
+) -> (String, bool) {
+    if raw.is_empty() {
+        return (String::new(), true);
+    }
+    if scheme == ShuangpinScheme::Full {
+        return (format_segmented_preedit(raw, ShuangpinScheme::Full), true);
+    }
+    // Apostrophes are Shuangpin syllable boundaries, not code-switch signals; Microsoft `;` is a
+    // valid key (`ing`) and must not trigger HardRawCode classification.
+    let classify_owned =
+        if scheme == ShuangpinScheme::Microsoft && (raw.contains('\'') || raw.contains(';')) {
+            Some(raw.replace('\'', "").replace(';', "n"))
+        } else if raw.contains('\'') {
+            Some(raw.replace('\'', ""))
+        } else {
+            None
+        };
+    let classify_input = classify_owned.as_deref().unwrap_or(raw);
+    if classify_code_switch(classify_input) != CodeSwitchSignal::AmbiguousAscii {
+        return (raw.to_string(), true);
+    }
+    let mut parts = Vec::new();
+    let mut complete = true;
+    for segment in raw.split('\'') {
+        if segment.is_empty() {
+            continue;
+        }
+        if !segment.is_ascii() {
+            parts.push(segment.to_string());
+            continue;
+        }
+        let lower = segment.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        if bytes.len() % 2 == 1 {
+            complete = false;
+        }
+        let pair_count = bytes.len() / 2;
+        for pair_index in 0..pair_count {
+            let i = pair_index * 2;
+            let expanded = expand_shuangpin_pair(scheme, bytes[i], bytes[i + 1]);
+            let mut canonical = "";
+            for &id in &expanded {
+                let candidate = canonical_syllable(id);
+                if candidate.len() > canonical.len() {
+                    canonical = candidate;
+                }
+            }
+            if canonical.is_empty() {
+                parts.push(segment[i..i + 2].to_string());
+            } else {
+                parts.push(canonical.to_string());
+            }
+        }
+    }
+    (parts.join("'"), complete)
+}
+
+/// Combines selected partial-prefix text with reconstructed full pinyin for AI conversion.
+fn join_partial_pinyin(partial_prefix: &str, full_pinyin: &str) -> String {
+    if partial_prefix.is_empty() {
+        full_pinyin.to_string()
+    } else if full_pinyin.is_empty() {
+        partial_prefix.to_string()
+    } else {
+        format!("{partial_prefix} {full_pinyin}")
+    }
 }
 
 /// Returns `true` when `lower_raw` ends with an incomplete `1..=5` letter Pinyin syllable prefix
