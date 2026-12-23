@@ -1,0 +1,20 @@
+[package]
+name = "chime-llm"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "OpenAI-compatible remote LLM client and prompt layer for Chime"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+ureq = "2.12"
+
+[dev-dependencies]
+tempfile = { workspace = true }
