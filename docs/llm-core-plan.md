@@ -93,7 +93,7 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
   - 全部走 `ffi_guard`；原有 `chime_llm_status_json` / `chime_llm_rewrite` / `chime_llm_convert_pinyin` 保持兼容。
 - **CLI**：`chime llm` 新增 `translate` / `summarize`，并为 `rewrite` / `polish` / `translate` / `summarize` 增加可选 `--stream`（实时输出 SSE delta）。
 - **Swift 设置页**：新增 `LLMConfigModel.swift`（DTO/编解码/任务映射/`LLMSettingsStore`）；`SettingsWindow.swift` 的「词库与 AI」Tab 新增「AI 润色与远程 LLM（llm.toml）」：启用开关、Base URL、模型 ID、API Key `SecureField`、timeout_ms、保存/重新载入与中文状态提示；后台调用 FFI，保存 0600，失败保留草稿和原文件；key 不入日志。`temperature` / `max_tokens` 不在 UI 展示但保存时原样保留。
-- **Swift 菜单/控制器**：`LLMRewriteController` 泛化为 polish / translate / summarize / convert-pinyin 任务，复用 `RewritePreviewPanel` 与选区 range+文本双重校验原子替换、Enter/Esc、复制、迟到响应忽略；`ChimeInputController.menu()` 新增「AI 翻译选中文本」「AI 摘要选中文本」「AI 整句拼音转换」（保留「AI 润色选中文本」）。整句拼音当前作用于**选中 ASCII 拼音**（例如选中 `ni hao`），尚未直接读取活动 preedit。
+- **Swift 菜单/控制器**：`LLMRewriteController` 泛化为 polish / translate / summarize / convert-pinyin 任务，复用 `RewritePreviewPanel` 与选区 range+文本双重校验原子替换、Enter/Esc、复制、迟到响应忽略；`ChimeInputController.menu()` 新增「AI 改写选中文本」「AI 翻译选中文本」「AI 摘要选中文本」「AI 整句拼音转换」（保留「AI 润色选中文本」）。整句拼音当前作用于**选中 ASCII 拼音**（例如选中 `ni hao`），尚未直接读取活动 preedit。
 - **文件**：`crates/llm/src/lib.rs`、`crates/ffi/src/llm.rs`、`crates/ffi/include/chime_ffi.h`、`apps/cli/src/main.rs`、`macos/Sources/ChimeIME/{LLMConfigModel,LLMRewriteController,ChimeInputController,SettingsWindow}.swift`、`macos/Tests/ChimeIMETests/LLMTaskModelTests.swift`。
 
 ### 验证证据（最终状态实测）
@@ -112,7 +112,7 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 ### 安装 / 使用 / 回滚
 - **试装前备份**：`cp -R "$HOME/Library/Input Methods/Chime.app" "$HOME/Library/Input Methods/Chime.app.bak"`；退出旧 Chime 进程后，将 `dist/Chime.app` 替换到 `~/Library/Input Methods/Chime.app`（保留 `~/Library/Application Support/Chime/config.toml` 与 `llm.toml`）；必要时 `lsregister -f` 并重启输入法/重新选择输入源。当前仅完成了 `dist/Chime.app` 构建，**尚未替换已安装 app**。
 - **配置**：打开偏好设置 →「词库与 AI」→「AI 润色与远程 LLM」，填写 Base URL / 模型 / API Key / 超时并保存；对应 `~/Library/Application Support/Chime/llm.toml`（0600）。也可直接编辑该文件或使用 `CHIME_LLM_CONFIG` 覆盖路径。
-- **使用**：在活动输入框选中文本 → 输入法菜单选择「AI 润色选中文本 / AI 翻译选中文本 / AI 摘要选中文本」；预览面板 Enter 原子替换、Esc 取消，选区变化则复制到剪贴板防误覆盖。整句拼音：选中 ASCII 拼音（如 `ni hao`）→「AI 整句拼音转换」。
+- **使用**：在活动输入框选中文本 → 输入法菜单选择「AI 润色选中文本 / AI 改写选中文本 / AI 翻译选中文本 / AI 摘要选中文本」；预览面板 Enter 原子替换、Esc 取消，选区变化则复制到剪贴板防误覆盖。整句拼音：选中 ASCII 拼音（如 `ni hao`）→「AI 整句拼音转换」。
 - **回滚**：退出 Chime，将备份的 `Chime.app.bak` 放回 `Chime.app`；删除或重命名 `llm.toml` 可关闭远程 AI；未改 `config.toml`；代码回滚在 `feat/llm-ai-core` 分支上进行。
 
 ### 已知边界 / 风险（后续 Phase）

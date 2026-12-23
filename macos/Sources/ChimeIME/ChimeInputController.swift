@@ -46,13 +46,14 @@ public final class ChimeInputController: IMKInputController {
 
     override public func menu() -> NSMenu! {
         let key = ObjectIdentifier(self)
-        let (cfg, isEng, pendingUpdate): (ChimeConfigDTO, Bool, ChimeReleaseManifest?) = MainActor.assumeIsolated {
-            (
-                ChimeEngineBridge.shared.getConfig() ?? .default,
-                ChimeEngineBridge.shared.isInlineEnglish(controllerKey: key),
-                ChimeUpdateManager.shared.availableAppUpdate
-            )
-        }
+        let (cfg, isEng, pendingUpdate): (ChimeConfigDTO, Bool, ChimeReleaseManifest?) =
+            MainActor.assumeIsolated {
+                (
+                    ChimeEngineBridge.shared.getConfig() ?? .default,
+                    ChimeEngineBridge.shared.isInlineEnglish(controllerKey: key),
+                    ChimeUpdateManager.shared.availableAppUpdate
+                )
+            }
 
         let menu = NSMenu(title: "Chime")
 
@@ -65,7 +66,8 @@ public final class ChimeInputController: IMKInputController {
         modeItem.target = self
         menu.addItem(modeItem)
 
-        let punctTitle = cfg.chinese_punctuation
+        let punctTitle =
+            cfg.chinese_punctuation
             ? "切换至英文半角标点 (.,)   ⌃."
             : "切换至中文全角标点 (。，)   ⌃."
         let punctItem = NSMenuItem(
@@ -102,6 +104,14 @@ public final class ChimeInputController: IMKInputController {
         aiPolishItem.target = self
         menu.addItem(aiPolishItem)
 
+        let aiRewriteItem = NSMenuItem(
+            title: LLMTask.rewrite.menuTitle,
+            action: #selector(aiRewriteSelectedText(_:)),
+            keyEquivalent: ""
+        )
+        aiRewriteItem.target = self
+        menu.addItem(aiRewriteItem)
+
         let aiTranslateItem = NSMenuItem(
             title: LLMTask.translate.menuTitle,
             action: #selector(aiTranslateSelectedText(_:)),
@@ -126,7 +136,9 @@ public final class ChimeInputController: IMKInputController {
         aiConvertPinyinItem.target = self
         menu.addItem(aiConvertPinyinItem)
 
-        let lastVoice = MainActor.assumeIsolated { ChimeVoiceController.shared.lastCompletedTranscript }
+        let lastVoice = MainActor.assumeIsolated {
+            ChimeVoiceController.shared.lastCompletedTranscript
+        }
         if !lastVoice.isEmpty {
             let copyVoiceItem = NSMenuItem(
                 title: "复制上次语音转写（\(lastVoice.count) 字）",
@@ -148,11 +160,12 @@ public final class ChimeInputController: IMKInputController {
         prefsItem.target = self
         menu.addItem(prefsItem)
 
-        let updateTitle = if let upd = pendingUpdate {
-            "发现新版本 v\(upd.version) — 立即升级…"
-        } else {
-            "检查更新…"
-        }
+        let updateTitle =
+            if let upd = pendingUpdate {
+                "发现新版本 v\(upd.version) — 立即升级…"
+            } else {
+                "检查更新…"
+            }
         let updateItem = NSMenuItem(
             title: updateTitle,
             action: #selector(checkForUpdates(_:)),
@@ -215,7 +228,8 @@ public final class ChimeInputController: IMKInputController {
             ChimeEngineBridge.shared.applyResponseToStoredClient(controllerKey: key, resp: resp)
             if resp.show_status_toast {
                 let caret = ChimeEngineBridge.shared.caretRect(for: key)
-                StatusToastPanel.shared.show(badge: resp.chinese_punctuation ? "中。" : "英.", caretRect: caret)
+                StatusToastPanel.shared.show(
+                    badge: resp.chinese_punctuation ? "中。" : "英.", caretRect: caret)
             }
         }
     }
@@ -239,6 +253,10 @@ public final class ChimeInputController: IMKInputController {
 
     @objc public func aiPolishSelectedText(_ sender: Any?) {
         presentLLMTask(.polish)
+    }
+
+    @objc public func aiRewriteSelectedText(_ sender: Any?) {
+        presentLLMTask(.rewrite)
     }
 
     @objc public func aiTranslateSelectedText(_ sender: Any?) {
@@ -324,8 +342,8 @@ public final class ChimeInputController: IMKInputController {
 
     override public func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event,
-              let input = ChimeKeyInput(event),
-              let client = (sender as? IMKTextInput) ?? self.client()
+            let input = ChimeKeyInput(event),
+            let client = (sender as? IMKTextInput) ?? self.client()
         else {
             return false
         }
@@ -366,7 +384,8 @@ public final class ChimeInputController: IMKInputController {
         if input.isCommandShortcut {
             let needsClearMarked: Bool = MainActor.assumeIsolated {
                 ChimeEngineBridge.shared.noteKeyActivityDuringShift()
-                return ChimeEngineBridge.shared.clearActiveCompositionForShortcut(controllerKey: key)
+                return ChimeEngineBridge.shared.clearActiveCompositionForShortcut(
+                    controllerKey: key)
             }
             if needsClearMarked {
                 ChimeSafeIMK.safeSetMarkedText(
@@ -379,29 +398,32 @@ public final class ChimeInputController: IMKInputController {
             return false
         }
 
-        let isAsciiAlnum = (input.ascii >= 0x30 && input.ascii <= 0x39)
+        let isAsciiAlnum =
+            (input.ascii >= 0x30 && input.ascii <= 0x39)
             || (input.ascii >= 0x41 && input.ascii <= 0x5A)
             || (input.ascii >= 0x61 && input.ascii <= 0x7A)
-        let shouldQueryLeftContext: Bool = if secure || !input.shouldReadSurroundingContext {
-            false
-        } else {
-            MainActor.assumeIsolated {
-                // Read surrounding document text at the start of a fresh Chinese composition OR on
-                // the first alphanumeric keystroke of a new inline-English token (0 XPC mid-word!)
-                // so Pangu spacing strictly sees the true character before the cursor (never stale
-                // CJK after clicking/navigating into English text or after an existing space).
-                if ChimeEngineBridge.shared.hadMarkedPreedit(for: key) {
-                    return false
+        let shouldQueryLeftContext: Bool =
+            if secure || !input.shouldReadSurroundingContext {
+                false
+            } else {
+                MainActor.assumeIsolated {
+                    // Read surrounding document text at the start of a fresh Chinese composition OR on
+                    // the first alphanumeric keystroke of a new inline-English token (0 XPC mid-word!)
+                    // so Pangu spacing strictly sees the true character before the cursor (never stale
+                    // CJK after clicking/navigating into English text or after an existing space).
+                    if ChimeEngineBridge.shared.hadMarkedPreedit(for: key) {
+                        return false
+                    }
+                    if ChimeEngineBridge.shared.isInlineEnglish(controllerKey: key) {
+                        return isAsciiAlnum
+                            && !ChimeEngineBridge.shared.isMidInlineEnglishWord(controllerKey: key)
+                    }
+                    return true
                 }
-                if ChimeEngineBridge.shared.isInlineEnglish(controllerKey: key) {
-                    return isAsciiAlnum
-                        && !ChimeEngineBridge.shared.isMidInlineEnglishWord(controllerKey: key)
-                }
-                return true
             }
-        }
 
-        let observedSurrounding: (left: String, right: String)? = shouldQueryLeftContext
+        let observedSurrounding: (left: String, right: String)? =
+            shouldQueryLeftContext
             ? ChimeSafeIMK.safeReadSurroundingContext(of: client)
             : nil
 
@@ -426,7 +448,8 @@ public final class ChimeInputController: IMKInputController {
                 )
                 if toggled != nil {
                     isModeToggleToast = true
-                    ChimeEngineBridge.shared.setInInlineEnglishWord(controllerKey: key, value: false)
+                    ChimeEngineBridge.shared.setInInlineEnglishWord(
+                        controllerKey: key, value: false)
                 }
                 return toggled
             }
@@ -479,7 +502,8 @@ public final class ChimeInputController: IMKInputController {
             }
         }
 
-        let needsToastAnchor = isModeToggleToast
+        let needsToastAnchor =
+            isModeToggleToast
             || (resp.show_status_toast && (!resp.toast_override.isEmpty || isPunctToggleToast))
         let validRect = applyClientOutput(
             controllerKey: key,
@@ -602,7 +626,8 @@ public final class ChimeInputController: IMKInputController {
                 bridge.recordObservedCaretRect(controllerKey: controllerKey, rect: rect)
                 CandidatePanel.shared.hide()
             } else {
-                bridge.updateCandidatePanel(controllerKey: controllerKey, response: resp, observedCaretRect: rect)
+                bridge.updateCandidatePanel(
+                    controllerKey: controllerKey, response: resp, observedCaretRect: rect)
             }
         }
         return rect
