@@ -172,7 +172,8 @@ enum AIWholeSentencePolicy {
         var result = String.UnicodeScalarView()
         for scalar in text.unicodeScalars {
             guard isASCIILetter(scalar) else { continue }
-            let lowered = scalar.value >= 65 && scalar.value <= 90 ? scalar.value + 32 : scalar.value
+            let lowered =
+                scalar.value >= 65 && scalar.value <= 90 ? scalar.value + 32 : scalar.value
             if let loweredScalar = Unicode.Scalar(lowered) {
                 result.append(loweredScalar)
             }
@@ -540,20 +541,16 @@ public final class AIWholeSentenceController {
         CandidatePanel.shared.setAISuggestion(nil)
 
         _ = ChimeEngineBridge.shared.commitComposition(controllerKey: controllerKey)
-        if ChimeEngineBridge.shared.hadMarkedPreedit(for: controllerKey) {
-            ChimeSafeIMK.safeSetMarkedText(
-                "",
-                selectionRange: NSRange(location: 0, length: 0),
-                replacementRange: NSRange(location: NSNotFound, length: 0),
-                into: client
-            )
-            ChimeEngineBridge.shared.setHadMarkedPreedit(for: controllerKey, value: false)
-        }
+        // `insertText` with NSNotFound replacement finishes the marked composition natively;
+        // sending an extra empty setMarkedText first is a cancel in Chromium (see ClientMarkUpdate)
+        // and can add an extra host edit/undo step. Mirror the standard commit path: insert first,
+        // then just clear the bridge's local marked-text flag.
         ChimeSafeIMK.safeInsertText(
             consumed.text,
             replacementRange: NSRange(location: NSNotFound, length: 0),
             into: client
         )
+        ChimeEngineBridge.shared.setHadMarkedPreedit(for: controllerKey, value: false)
         CandidatePanel.shared.setAISuggestion(nil)
         CandidatePanel.shared.hide()
         StatusToastPanel.shared.show(badge: "✨ AI 整句已上屏", caretRect: anchor)

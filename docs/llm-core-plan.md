@@ -145,6 +145,14 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - 双盲 review（正确性/契约 + 产品/UX）修复：鼠标点击后旧 AI pill/session 残留、双拼键位被当全拼（M1b 显式仅 Full，双拼转全拼留 M2）、方向键/网格/标点误重发 LLM、设置草稿未校验/关闭后仍生效、hidden panel 盲插、pill 位置翻转/hover/tooltip、stream delta 主线程 hop。
 - 验证：`swift test` 97 tests / 0 failures（84+13）；`swift build`；Rust `chime-llm` 17 / FFI llm 14 / clippy / fmt 通过；真实端点 sync convert-pinyin `ni'hao'shi'jie` → `你好世界`（CLI 冒烟，2.44s，key 未打印）。
 - 已知边界：current pinyin combination 的左上下文读依赖 `safeReadSurroundingContext`（debounce 后一次同步 IPC；慢宿主可能延迟，待真机/性能验证）；双拼方案 M1b 静默禁用；M1b 与 M1a 新包真机 UI 交互、真实 SSE 取消/迟到、跨宿主 marked text 清理均待解锁后补测。
+- 评审后补修（2026-12-24）：AI 整句采用提交不再先发空 `setMarkedText("")`，改为 `commitComposition` → `insertText(replacementRange: NSNotFound)` → 清 bridge `hadMarkedPreedit`，与标准提交路径一致，避免 Chromium 将空标记视为取消或增加撤销步（`ClientInput.swift` 注释依据）；补修后 Swift 97 tests 仍 0 failures。
+
+## 安装状态与回滚说明（2026-12-24；为解锁后真机验证覆盖）
+
+- 当前 `~/Library/Input Methods/Chime.app` 为最新 M1a+M1b 构建（`341adcc` + 上述提交顺序补修；2026-12-24 02:08:37 安装，二进制 SHA-256 `e71d6ef5…` 与 `dist/Chime.app` 一致，PID 12941 运行中）；当前输入源已切到 `app.tyrchen.inputmethod.Chime.Pinyin`。
+- 覆盖原因：总体目标原要求不覆盖已安装 App，但为解锁后直接在真机验证 M1a（Option+Return 胶囊/流式）与 M1b（自动整句 Tab 上屏），经前序授权保留最新构建安装；官方 `v0.43.1` 与 M0 备份均在 `~/Library/Application Support/Chime/backups/`，可一键回滚：
+  `ditto "$HOME/Library/Application Support/Chime/backups/Chime-v0.43.1-official-20261224.app" "$HOME/Library/Input Methods/Chime.app"`（重启 Chime 即可）。
+- 真实配置未改：`config.toml`（1484 bytes，mtime `2026-12-23 23:23:38`）与 `llm.toml`（0600，215 bytes，mtime `2026-12-24 01:18:19`，key 未打印）均未被本次构建/安装修改。
 
 ## 后续待办
 
