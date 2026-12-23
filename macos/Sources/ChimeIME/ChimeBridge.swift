@@ -1526,6 +1526,7 @@ public final class ChimeEngineBridge {
             activeControllerKey = nil
         }
         CandidatePanel.shared.hide()
+        AIWholeSentenceController.shared.clear()
         StatusToastPanel.shared.hide()
         syncMenuBarEnBadge()
         guard let slot = slots.removeValue(forKey: controllerKey), let handle, slot.sessionId != 0 else {
@@ -1536,6 +1537,7 @@ public final class ChimeEngineBridge {
 
     public func reset(controllerKey: ObjectIdentifier) {
         CandidatePanel.shared.hide()
+        AIWholeSentenceController.shared.clear()
         guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else { return }
         chime_reset_session(handle, slot.sessionId)
     }
@@ -1757,6 +1759,7 @@ public final class ChimeEngineBridge {
 
     public func applyResponseToStoredClient(controllerKey: ObjectIdentifier, resp: ChimeResponse) {
         guard let slot = slots[controllerKey], let client = slot.lastClientObject as? IMKTextInput else {
+            AIWholeSentenceController.shared.clear()
             return
         }
         if !resp.committed_text.isEmpty {
@@ -1772,6 +1775,11 @@ public final class ChimeEngineBridge {
         } else {
             CandidatePanel.shared.update(response: resp, caretRect: slot.lastCaretRect)
         }
+        AIWholeSentenceController.shared.handleCoreResponse(
+            preedit: resp.preedit_text,
+            controllerKey: controllerKey,
+            client: client
+        )
     }
 
     public func getConfig() -> ChimeConfigDTO? {

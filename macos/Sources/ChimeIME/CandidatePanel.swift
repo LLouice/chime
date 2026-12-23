@@ -213,6 +213,7 @@ public final class CandidatePanel: NSPanel {
     public var onToggleGrid: (() -> Void)?
     public var onTogglePunctuation: (() -> Void)?
     public var onToggleEnglish: (() -> Void)?
+    public var onAcceptAISuggestion: (() -> Void)?
 
     private let backdrop = PanelBackdrop(appearance: .default)
     private let rootStack = NSStackView()
@@ -229,6 +230,10 @@ public final class CandidatePanel: NSPanel {
     private var sessionPlacedAbove: Bool?
     private var lastAnchorScreenFrame: NSRect?
 
+    private var aiSuggestionText: String?
+    private var lastResponse: ChimeResponse?
+    private var lastCaretRect: NSRect?
+
     private struct RenderedSnapshot: Equatable {
         let candidateKeys: [String]
         let highlightedIndex: Int
@@ -236,6 +241,7 @@ public final class CandidatePanel: NSPanel {
         let totalPages: Int
         let gridExpanded: Bool
         let ghostText: String
+        let aiSuggestionText: String?
         let inlineEnglishMode: Bool
         let chinesePunctuation: Bool
         let candidateLayout: String
@@ -337,10 +343,12 @@ public final class CandidatePanel: NSPanel {
 
     public func update(response: ChimeResponse, caretRect: NSRect, preservePosition: Bool = false) {
         let candidates = response.candidates
-        if candidates.isEmpty && response.ghost_text.isEmpty {
+        if candidates.isEmpty && response.ghost_text.isEmpty && aiSuggestionText == nil {
             hide()
             return
         }
+        lastResponse = response
+        lastCaretRect = caretRect
         // Dismiss any lingering mode-switch HUD pill the moment candidates appear so they never overlap!
         StatusToastPanel.shared.hide()
 
@@ -353,6 +361,7 @@ public final class CandidatePanel: NSPanel {
             totalPages: response.total_pages,
             gridExpanded: response.grid_expanded,
             ghostText: response.ghost_text,
+            aiSuggestionText: aiSuggestionText,
             inlineEnglishMode: response.inline_english_mode,
             chinesePunctuation: response.chinese_punctuation,
             candidateLayout: response.candidate_layout,
@@ -380,15 +389,25 @@ public final class CandidatePanel: NSPanel {
             rootStack.addArrangedSubview(
                 buildGhostCompletionPill(ghostText: response.ghost_text, fontSize: fontSize, cellHeight: lockedCellHeight)
             )
-        } else if response.grid_expanded {
+        } else if !candidates.isEmpty && response.grid_expanded {
             buildExpandedGrid(
                 response: response,
                 fontSize: fontSize,
                 cellHeight: lockedCellHeight,
                 maxScreenWidth: activeScreenWidth
             )
-        } else {
+        } else if !candidates.isEmpty {
             buildCompactBar(response: response, fontSize: fontSize, cellHeight: lockedCellHeight)
+        }
+        var aiPillView: NSView?
+        if let aiSuggestionText {
+            let pill = buildAISuggestionPill(
+                text: aiSuggestionText,
+                fontSize: fontSize,
+                cellHeight: lockedCellHeight
+            )
+            aiPillView = pill
+            rootStack.addArrangedSubview(pill)
         }
 
         rootStack.layoutSubtreeIfNeeded()
@@ -401,12 +420,19 @@ public final class CandidatePanel: NSPanel {
         let previousContentX = previousFrame.origin.x + lastBleedInset
 
         let origin: NSPoint
+        let placedAboveForLayout: Bool
         if preservePosition && wasVisible, let lockedAnchor = sessionAnchorCaret {
-            // Async Route A refresh: keep the exact vertical anchor & top-left horizontal origin
-            // (only nudge left if the expanded width would clip the right screen edge).
+            // Async Route A / AI pill refresh: keep the exact top-left horizontal origin, but
+            // re-evaluate vertical placement if the taller AI row no longer fits below the caret.
             let screen = Self.screen(for: lockedAnchor.origin)
             let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            let placedAbove = sessionPlacedAbove ?? false
+            let placement = Self.preservedVerticalPlacement(
+                fittingHeight: fitting.height,
+                lockedAnchor: lockedAnchor,
+                visible: visible,
+                previouslyPlacedAbove: sessionPlacedAbove ?? false
+            )
+            placedAboveForLayout = placement.placedAbove
             var x = previousContentX
             if x + fitting.width > visible.maxX - 8.0 {
                 x = max(visible.minX + 8.0, visible.maxX - fitting.width - 8.0)
@@ -414,12 +440,7 @@ public final class CandidatePanel: NSPanel {
             if x < visible.minX + 8.0 {
                 x = visible.minX + 8.0
             }
-            let y: CGFloat = if placedAbove {
-                min(visible.maxY - fitting.height - 6.0, lockedAnchor.maxY + 6.0)
-            } else {
-                max(visible.minY + 6.0, lockedAnchor.minY - fitting.height - 6.0)
-            }
-            origin = NSPoint(x: round(x), y: round(y))
+            origin = NSPoint(x: round(x), y: round(placement.y))
         } else {
             let effectiveAnchor = resolveSessionAnchor(incomingCaret: caretRect, wasVisible: wasVisible)
             let (computedOrigin, placedAbove) = Self.anchoredOrigin(
@@ -430,7 +451,16 @@ public final class CandidatePanel: NSPanel {
             sessionAnchorCaret = effectiveAnchor
             sessionPlacedAbove = placedAbove
             lastAnchorScreenFrame = Self.screen(for: effectiveAnchor.origin)?.frame
+            placedAboveForLayout = placedAbove
             origin = computedOrigin
+        }
+
+        // Keep the candidate bar closest to the caret: when the panel is above the caret the AI
+        // pill sits above the candidates; when below, the pill stays below the candidates.
+        if placedAboveForLayout, let aiPillView {
+            rootStack.removeArrangedSubview(aiPillView)
+            rootStack.insertArrangedSubview(aiPillView, at: 0)
+            rootStack.layoutSubtreeIfNeeded()
         }
 
         // Grow outward around the content rect so the glass edge lands where the anchor math put it.
@@ -457,6 +487,9 @@ public final class CandidatePanel: NSPanel {
     }
 
     public func hide() {
+        aiSuggestionText = nil
+        lastResponse = nil
+        lastCaretRect = nil
         sessionAnchorCaret = nil
         sessionPlacedAbove = nil
         lastAnchorScreenFrame = nil
@@ -464,6 +497,64 @@ public final class CandidatePanel: NSPanel {
         if self.isVisible {
             self.orderOut(nil)
         }
+    }
+
+    /// Stores or clears the automatic AI whole-sentence suggestion while the panel is visible.
+    /// A hidden panel never holds an invisible pending suggestion; visible panels re-render from
+    /// the last response without moving the locked caret anchor.
+    public func setAISuggestion(_ text: String?) {
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (trimmed?.isEmpty ?? true) ? nil : trimmed
+        guard isVisible, let lastResponse else {
+            if normalized == nil {
+                aiSuggestionText = nil
+            }
+            return
+        }
+        guard normalized != aiSuggestionText else { return }
+        aiSuggestionText = normalized
+        update(
+            response: lastResponse,
+            caretRect: lastCaretRect ?? sessionAnchorCaret ?? .zero,
+            preservePosition: true
+        )
+    }
+
+    /// Re-evaluates vertical placement for `preservePosition: true` refreshes. If the expanded AI
+    /// pill height no longer fits on the previously chosen side, flip to the other side when it
+    /// fits (or to the roomier side when neither fits) so the panel never covers the caret.
+    nonisolated static func preservedVerticalPlacement(
+        fittingHeight: CGFloat,
+        lockedAnchor: NSRect,
+        visible: NSRect,
+        previouslyPlacedAbove: Bool
+    ) -> (y: CGFloat, placedAbove: Bool) {
+        let gap: CGFloat = 6
+        let margin: CGFloat = 6
+        let belowY = lockedAnchor.minY - fittingHeight - gap
+        let aboveY = lockedAnchor.maxY + gap
+        let belowFits = belowY >= visible.minY + margin
+        let aboveFits = aboveY + fittingHeight <= visible.maxY - margin
+        let spaceBelow = max(0, lockedAnchor.minY - (visible.minY + margin) - gap)
+        let spaceAbove = max(0, (visible.maxY - margin) - lockedAnchor.maxY - gap)
+
+        let placedAbove: Bool
+        if belowFits && aboveFits {
+            placedAbove = previouslyPlacedAbove
+        } else if belowFits {
+            placedAbove = false
+        } else if aboveFits {
+            placedAbove = true
+        } else {
+            placedAbove = spaceAbove > spaceBelow
+        }
+
+        let y: CGFloat = if placedAbove {
+            min(visible.maxY - fittingHeight - margin, aboveY)
+        } else {
+            max(visible.minY + margin, belowY)
+        }
+        return (y, placedAbove)
     }
 
     /// Stabilizes the vertical caret anchor across consecutive keystrokes within the same
@@ -490,6 +581,63 @@ public final class CandidatePanel: NSPanel {
         // Same composition line: keep locked vertical baseline (`minY` & `height`) rock-steady and
         // keep horizontal anchor left-pinned to the start of the active preedit.
         return locked
+    }
+
+    // MARK: - 1b. AI Whole-Sentence Suggestion Pill
+
+    private func buildAISuggestionPill(
+        text: String,
+        fontSize: CGFloat,
+        cellHeight: CGFloat
+    ) -> NSView {
+        let container = ClickableActionView(hoverEnabled: true) { [weak self] in
+            self?.onAcceptAISuggestion?()
+        }
+        container.wantsLayer = true
+        cornerStyle.applyBadge(to: container.layer)
+        container.setHoverBackgrounds(
+            normal: theme.normalBackground,
+            hover: theme.normalHoverBackground
+        )
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        let badge = makeTagBadge(text: "✨ AI 整句", accent: true)
+        let resultLabel = NSTextField(labelWithString: text)
+        resultLabel.font = NSFont.systemFont(
+            ofSize: min(15, max(12, fontSize - 1)),
+            weight: .medium
+        )
+        resultLabel.textColor = theme.primaryText
+        resultLabel.lineBreakMode = .byTruncatingTail
+        resultLabel.maximumNumberOfLines = 1
+        resultLabel.usesSingleLineMode = true
+        resultLabel.toolTip = text
+        container.toolTip = text
+        resultLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let resultWidth = resultLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 420)
+        resultWidth.priority = .defaultHigh
+
+        let hintLabel = NSTextField(labelWithString: "Tab 采用 · 继续输入忽略")
+        hintLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        hintLabel.textColor = theme.tertiaryText
+
+        row.addArrangedSubview(badge)
+        row.addArrangedSubview(resultLabel)
+        row.addArrangedSubview(hintLabel)
+
+        container.addSubview(row)
+        NSLayoutConstraint.activate([
+            container.heightAnchor.constraint(equalToConstant: cellHeight),
+            row.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 4),
+            row.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -4),
+            row.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            resultWidth
+        ])
+        return container
     }
 
     // MARK: - 1. Ghost Completion Pill (`一路 Tab`)
@@ -1081,6 +1229,9 @@ private final class ClickableCandidateView: NSView {
 private final class ClickableActionView: NSView {
     private let hoverEnabled: Bool
     private let onClick: () -> Void
+    private var normalBackground: NSColor?
+    private var hoverBackground: NSColor?
+    private var isHovered = false
 
     init(hoverEnabled: Bool = false, onClick: @escaping () -> Void) {
         self.hoverEnabled = hoverEnabled
@@ -1092,6 +1243,29 @@ private final class ClickableActionView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    /// Uses explicit theme colors for hover so leaving the pill restores its normal appearance
+    /// instead of leaving a permanent system-gray block behind.
+    func setHoverBackgrounds(normal: NSColor, hover: NSColor) {
+        normalBackground = normal
+        hoverBackground = hover
+        wantsLayer = true
+        applyHoverBackground()
+    }
+
+    private func applyHoverBackground() {
+        guard let layer, let color = isHovered ? hoverBackground : normalBackground else {
+            return
+        }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer.backgroundColor = color.cgColor
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyHoverBackground()
     }
 
     override func updateTrackingAreas() {
@@ -1110,12 +1284,22 @@ private final class ClickableActionView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         guard hoverEnabled else { return }
-        layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.32).cgColor
+        isHovered = true
+        if hoverBackground != nil || normalBackground != nil {
+            applyHoverBackground()
+        } else {
+            layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.32).cgColor
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
         guard hoverEnabled else { return }
-        layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.18).cgColor
+        isHovered = false
+        if hoverBackground != nil || normalBackground != nil {
+            applyHoverBackground()
+        } else {
+            layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.18).cgColor
+        }
     }
 
     override func mouseDown(with event: NSEvent) {

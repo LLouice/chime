@@ -135,13 +135,20 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - 流式 C ABI（`ChimeLlmStreamCallback`/`apply_stream`/`convert_pinyin_stream`/`convert_pinyin_context`/`cancel`）与 Swift 流式预览、50ms delta 合并、真取消、重试、错误清空 partial、普通字母 pass-through/dismiss 已实现；Rust reader 线程取消可在首 token 前约 25ms 返回 cancelled final，支持非 SSE 普通 JSON 回退。
 - 配置新增 `streaming`、`action_hotkey`、`auto_pinyin`、`auto_pinyin_delay_ms`、`auto_pinyin_min_chars`；设置页完整字段、保存并测试连接、失败草稿保留、`ensureLoaded` 失败重试、菜单发现入口均已实现。
 - 双盲 review 两路（正确性/契约；产品/UX）发现已修复：语音 arming 吞 Option+Return、预览面板误吞 R/C/Tab/Command、partial 错误残留、560 窗口截断、句末标点与闭引号边界、禁用/未加载误拦截、节流/测试连接/菜单发现性等。
-- 验证：`cargo test -p chime-llm` 17 passed；`cargo test -p chime-ffi --lib llm` 14 passed；`cargo check -p chime-cli`、相关 clippy、`cargo +nightly fmt --check` 通过；`swift build` 成功；`swift test` 84 tests / 0 failures。
-- 未完成：M1a 新包的真机 UI 手测（测试期间 macOS 屏幕锁定，无法激活 TextEdit/胶囊；M0 真机菜单/设置/撤销已测）；M1b 活动拼音自动候选尚未接入。
+- 验证：`cargo test -p chime-llm` 17 passed；`cargo test -p chime-ffi --lib llm` 14 passed；`cargo check -p chime-cli`、相关 clippy、`cargo +nightly fmt --check` 通过；`swift build` 成功；`swift test` 84 tests / 0 failures（M1a 基线）。
+- 未完成：M1a 新包的真机 UI 手测（测试期间 macOS 屏幕锁定，无法激活 TextEdit/胶囊；M0 真机菜单/设置/撤销已测）；M1b 活动拼音自动候选已在下方实现（headless 验证；真机待补测）。
+
+## M1b 实施结果（2026-12-24，observed；真机 UI 待补测）
+
+- 新增 `AIWholeSentenceController.swift` + `AIWholeSentenceTests.swift`：`AIWholeSentencePolicy` 门控（已加载/启用/auto_pinyin/配置校验通过/全拼方案/非 inline English/非安全输入/字母数>=min_chars/≥2 音节/active marked preedit）、左上下文剥离当前 preedit 并截到 240 字符、`AIWholeSentenceTracker` generation/requestID 状态机、`chime_llm_convert_pinyin_stream` final-only 更新（delta 不 hop 主线程）、`Unmanaged` final-once 释放、取消/迟到忽略、静默失败、`Tab`/点击采用单次 `insertText` 上屏并清 composition/marked/pill。
+- `CandidatePanel` 增加非侵入式「✨ AI 整句」可点击 pill（候选栏/ghost/网格下方；面板在光标上方时在候选栏上方）、snapshot/anchor 保持、tooltip 全文、主题 normal/hover 背景；`ChimeInputController`/`ChimeBridge` 在所有 core 变更入口统一调用 `handleCoreResponse`（同一 preedit 保留状态，变化才重排，空清空），鼠标选候选/commit/语音/reset/deactivate/Command 快捷键正确失效旧 session；plain Tab 有 suggestion 时优先采用，否则透传 Rime。
+- 双盲 review（正确性/契约 + 产品/UX）修复：鼠标点击后旧 AI pill/session 残留、双拼键位被当全拼（M1b 显式仅 Full，双拼转全拼留 M2）、方向键/网格/标点误重发 LLM、设置草稿未校验/关闭后仍生效、hidden panel 盲插、pill 位置翻转/hover/tooltip、stream delta 主线程 hop。
+- 验证：`swift test` 97 tests / 0 failures（84+13）；`swift build`；Rust `chime-llm` 17 / FFI llm 14 / clippy / fmt 通过；真实端点 sync convert-pinyin `ni'hao'shi'jie` → `你好世界`（CLI 冒烟，2.44s，key 未打印）。
+- 已知边界：current pinyin combination 的左上下文读依赖 `safeReadSurroundingContext`（debounce 后一次同步 IPC；慢宿主可能延迟，待真机/性能验证）；双拼方案 M1b 静默禁用；M1b 与 M1a 新包真机 UI 交互、真实 SSE 取消/迟到、跨宿主 marked text 清理均待解锁后补测。
 
 ## 后续待办
 
-- 解锁后安装最新 `dist/Chime.app`，手测 M1a：选 Chime 输入源 → TextEdit 输入/撤销 → Option+Return 胶囊 → 2/3/4/5 任务流式预览 → Esc 取消 → 重试/复制 → 点击外部/超时关闭 → 设置页完整字段保存/测试连接。
-- 实现 M1b：活动拼音停顿自动生成 AI 整句候选（Tab 采用、继续输入取消、Rime 快路径不变）。
-- 将 LLM 整句拼音转换接入 Chime 候选/提交路径（独立 AI 模式，保留 Rime 快路径）。
-- 将流式 SSE 接到 FFI/Swift 预览与真正取消；引入 diff 预览、Keychain、缓存与防抖。
+- 解锁后安装最新 `dist/Chime.app`，手测 M1a/M1b：选 Chime 输入源 → TextEdit 输入/撤销 → Option+Return 胶囊 → 2/3/4/5 任务流式预览 → Esc 取消 → 重试/复制 → 点击外部/超时关闭 → 设置页完整字段保存/测试连接；拼音停顿出现「✨ AI 整句」→ Tab 采用 → Space/数字/方向键/鼠标点候选/切换应用/双拼/安全输入无回归。
+- M2 补双拼转全拼自动候选、真实认证宿主回归与性能优化。
+- M2 引入 diff 预览、Keychain、缓存与防抖；语音/多宿主深度打磨。
 - 引入更多识别/上下文能力，持续对标 UnimeType 产品特性。

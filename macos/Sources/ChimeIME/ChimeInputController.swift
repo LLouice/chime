@@ -39,6 +39,7 @@ public final class ChimeInputController: IMKInputController {
         let key = ObjectIdentifier(self)
         MainActor.assumeIsolated {
             AIActionPalettePanel.shared.dismiss()
+            AIWholeSentenceController.shared.clear()
             ChimeEngineBridge.shared.deactivate(controllerKey: key)
         }
         super.deactivateServer(sender)
@@ -520,7 +521,29 @@ public final class ChimeInputController: IMKInputController {
             return false
         }
         if voiceConsumed {
+            if type == .keyDown {
+                MainActor.assumeIsolated {
+                    AIWholeSentenceController.shared.clear()
+                }
+            }
             return true
+        }
+
+        // Plain Tab adopts the automatic AI whole-sentence candidate before the core sees it.
+        // Other keys pass through untouched; after the core response we reconcile the AI session
+        // so arrow/page/grid/punctuation updates with unchanged preedit keep the suggestion alive.
+        if type == .keyDown {
+            let isPlainTab = AIWholeSentencePolicy.isPlainTab(keyCode: keyCode, flags: flags)
+            if isPlainTab,
+                MainActor.assumeIsolated({
+                    AIWholeSentenceController.shared.acceptIfAvailable(
+                        controllerKey: key,
+                        client: unsafeClient
+                    )
+                })
+            {
+                return true
+            }
         }
 
         // Fast-path Command shortcuts (`Cmd+W`, `Cmd+Q`, etc.) straight back to the host app
@@ -528,6 +551,7 @@ public final class ChimeInputController: IMKInputController {
         if input.isCommandShortcut {
             let needsClearMarked: Bool = MainActor.assumeIsolated {
                 ChimeEngineBridge.shared.noteKeyActivityDuringShift()
+                AIWholeSentenceController.shared.clearForKeystroke(controllerKey: key)
                 return ChimeEngineBridge.shared.clearActiveCompositionForShortcut(
                     controllerKey: key)
             }
@@ -629,6 +653,7 @@ public final class ChimeInputController: IMKInputController {
         // unnecessary `setMarkedText("")` when there was no active preedit!
         if !resp.handled && resp.committed_text.isEmpty && resp.preedit_text.isEmpty {
             MainActor.assumeIsolated {
+                AIWholeSentenceController.shared.clear()
                 CandidatePanel.shared.hide()
             }
             return false
@@ -640,6 +665,7 @@ public final class ChimeInputController: IMKInputController {
             let curSel = ChimeSafeIMK.safeSelectedRange(of: client)
             if curSel.location == NSNotFound || curSel.location < resp.replace_prev_chars {
                 MainActor.assumeIsolated {
+                    AIWholeSentenceController.shared.clear()
                     ChimeEngineBridge.shared.reset(controllerKey: key)
                 }
                 return false
@@ -681,6 +707,14 @@ public final class ChimeInputController: IMKInputController {
                 )
             }
         }
+
+        MainActor.assumeIsolated {
+            AIWholeSentenceController.shared.handleCoreResponse(
+                preedit: resp.preedit_text,
+                controllerKey: key,
+                client: unsafeClient
+            )
+        }
         return resp.handled
     }
 
@@ -688,7 +722,9 @@ public final class ChimeInputController: IMKInputController {
         let key = ObjectIdentifier(self)
         let resolvedClient = (sender as? IMKTextInput) ?? self.client()
         let resp: ChimeResponse? = MainActor.assumeIsolated {
-            ChimeEngineBridge.shared.commitComposition(controllerKey: key)
+            let committed = ChimeEngineBridge.shared.commitComposition(controllerKey: key)
+            AIWholeSentenceController.shared.clear()
+            return committed
         }
         guard let resp, let client = resolvedClient else { return }
         if !resp.committed_text.isEmpty {

@@ -48,9 +48,9 @@ Chime 已经拥有成熟、低延迟的中文拼音输入底座（Rime/神经拼
 - **双盲 review 修复**：修复 voice arming 与 Option+Return 冲突、预览面板误吞普通字母/快捷键、partial error 误提交、560 窗口截断当前句、闭引号/括号句界、`enabled=false` 误拦截、`ensureLoaded` 失败不重试、流式渲染节流、测试连接旧配置等。
 - **测试**：Rust `chime-llm` 17、FFI llm 14、Swift 84（0 failures）、clippy/fmt/check 通过；M0 真机 UI 已过；M1a 真机 UI 因测试期间屏幕锁定未完成，解锁后补测 Option+Return 胶囊/流式/取消/重试。
 
-- **自动整句 AI 候选（M1b 待实现）**：拼音输入停顿（默认 300ms，≥2 音节）后后台调用 `convert-pinyin`，把结果作为候选栏中的「AI 整句」候选/灰字提示；按 `Tab` 采用并提交，继续输入自动取消旧请求；Rime 原有候选与 Space 不变；可在设置关闭/调延迟（配置字段与设置 UI 已在 M1a 就绪）。
-- **一键 AI 动作胶囊**：默认 `Option+Return`（可配置）呼出非侵入胶囊：`1 转换`、`2 润色`、`3 翻译`、`4 摘要`、`5 解释`；有选区处理选区，无选区自动提取光标所在当前句；`3/5` 额外支持空输入剪贴板；动作直接数字/字母键触发；Esc 关闭。
-- **流式 UI + 真取消 + 重试**：Rust SSE 通过 C ABI 回调到 Swift；预览面板逐 token 更新，取消会终止读取；超时/错误显示简短提示；支持重试（换一个/重试），结果保持单步撤销。
+- **自动整句 AI 候选（M1b 已完成，代码/headless 测试；真机 UI 待解锁后补测）**：活动拼音停顿（默认 300ms、字母数≥6、≥2 音节、仅全拼方案；可关闭/调延迟/min_chars）后后台 `chime_llm_convert_pinyin_stream`（带 best-effort 左上下文）自动生成「✨ AI 整句」候选，非侵入式显示在候选栏下方（面板在光标上方时显示在上方）；按 `Tab` 或点击采用，单次 `insertText` 上屏；继续输入改变 preedit 才取消旧请求并重排，方向键/翻页/网格/标点等 preedit 不变操作保留原 suggestion，不重复调用；鼠标选候选/commit/deactivate/语音/Command 快捷键统一失效旧 session；失败/取消静默降级，迟到结果按 generation 忽略；配置草稿校验失败/关闭/双拼方案时静默禁用（双拼转全拼留 M2）。双盲 review 修复了鼠标交互旧 session、双拼误转、导航误重发、配置草稿门控、AI pill 定位/hover/tooltip、stream delta 主线程 hop 等问题。
+- **M1 设计基线（M1a 已实现；后续差异以 M1a/M1b 条目为准）**：一键动作胶囊默认 `Option+Return`，`1/C 拼音转换、2/P 润色、3/T 翻译、4/S 摘要、5/R 改写`；有选区处理选区，无选区自动提取当前句；动作直接数字/字母键触发；Esc 关闭；3/5 空选区剪贴板暂未实现（后续 M2）。
+- **流式 UI + 真取消 + 重试（M1a 已实现）**：Rust SSE 通过 C ABI 回调到 Swift；预览面板增量更新，取消快速终止；错误显示简短提示并可重试；结果保持单步撤销。
 - **完整设置持久化**：`llm.toml` 扩展字段：`streaming`、`auto_pinyin`、`auto_pinyin_delay_ms`、`auto_pinyin_min_chars`、`action_hotkey`、`temperature`、`max_tokens`；设置页支持编辑/校验/保存/重新载入与「测试连接」，不打印 key；保留 0600。
 - **上下文与交互细节**：提取当前句（按中英文标点/换行边界，UTF-16 安全、上限 4000）；预览面板显示当前动作/耗时；选区变化复制回退；不抢焦点。
 
