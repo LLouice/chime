@@ -1,9 +1,9 @@
 //! Narrow C-ABI hourglass waist bridging `chime-core` to Swift 6 (`@MainActor` `AppKit`/IMK
 //! on `macOS` and pure `UIKit` keyboard extension on `iOS`).
 
+mod llm;
 #[cfg(feature = "voice-mlx")]
 mod voice;
-
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -16,6 +16,7 @@ use chime_core::{
     Candidate, ChimeConfig, ChimeEngine, EngineResponse, KeyEvent, NeuralReranker, TouchKeyAlt,
     TouchKeyHint,
 };
+pub use llm::*;
 use serde::Deserialize;
 #[cfg(feature = "voice-mlx")]
 pub use voice::*;

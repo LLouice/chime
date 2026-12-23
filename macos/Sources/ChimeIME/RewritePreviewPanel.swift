@@ -105,6 +105,8 @@ public final class RewritePreviewPanel: NSPanel {
     private var bodyHeightConstraint: NSLayoutConstraint?
     private var anchorCaret: NSRect?
     private var preferBelowCaret = true
+    private var tabPillView: NSView?
+    private var rawPillView: NSView?
 
     private init() {
         super.init(
@@ -131,12 +133,15 @@ public final class RewritePreviewPanel: NSPanel {
     public func present(
         anchor: NSRect,
         instruction: String,
-        statusText: String = "正在加载本地改写模型…"
+        statusText: String = "正在加载本地改写模型…",
+        showsVoiceActions: Bool = true
     ) {
         anchorCaret = anchor
         currentInstruction = instruction
         currentRewrittenText = ""
         isStreaming = true
+        tabPillView?.isHidden = !showsVoiceActions
+        rawPillView?.isHidden = !showsVoiceActions
 
         let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor.origin) }) ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -183,12 +188,24 @@ public final class RewritePreviewPanel: NSPanel {
         relayoutAndOrderFront()
     }
 
-    public func showError(_ message: String) {
+    public func showError(_ message: String, title: String = "改写失败") {
         isStreaming = false
         statusDot.layer?.backgroundColor = NSColor.systemRed.cgColor
-        telemetryLabel.stringValue = "改写失败"
+        telemetryLabel.stringValue = title
         telemetryLabel.textColor = .systemRed
         applyBodyText(message, isPlaceholder: false, isError: true)
+        relayoutAndOrderFront()
+    }
+
+    /// Marks a non-streaming remote LLM result complete (AI polish has no token stream/telemetry).
+    public func markCompletedRemote(finalText: String, elapsedMs: UInt64) {
+        currentRewrittenText = finalText
+        isStreaming = false
+        statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
+        telemetryLabel.stringValue = String(format: "完成 · %d ms", elapsedMs)
+        telemetryLabel.textColor = .secondaryLabelColor
+        applyBodyText(finalText.isEmpty ? "（未生成内容）" : finalText, isPlaceholder: finalText.isEmpty)
+        scrollToBottom()
         relayoutAndOrderFront()
     }
 
@@ -334,6 +351,8 @@ public final class RewritePreviewPanel: NSPanel {
         let rawPill = RewriteActionPill(keyText: "R", titleText: "原话直出") { [weak self] in
             self?.onInsertRawSpeech?()
         }
+        tabPillView = tabPill
+        rawPillView = rawPill
         let copyPill = RewriteActionPill(keyText: "C", titleText: "复制") { [weak self] in
             guard let self, !self.currentRewrittenText.isEmpty else { return }
             self.onCopy?(self.currentRewrittenText)

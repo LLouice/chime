@@ -54,6 +54,7 @@ chime-decoder = { version = "0.43.1", path = "crates/decoder" }
 chime-core = { version = "0.43.1", path = "crates/core" }
 chime-voice = { version = "0.43.1", path = "crates/voice" }
 chime-rewrite = { version = "0.43.1", path = "crates/rewrite" }
+chime-llm = { version = "0.43.1", path = "crates/llm" }
 
 [profile.release]
 opt-level = 3

@@ -24,6 +24,7 @@ use chime_lexicon::{
     CompiledDict, CompiledDictBuilder, Lexicon, build_comprehensive_lexicon, parse_bdict_bytes,
     parse_rime_dict_yaml, parse_scel_bytes, parse_tsv_dict,
 };
+use chime_llm::{LlmClient, LlmConfig};
 use chime_neural::{AsyncRerankHandle, LoraMountSpec, LoraRouting, TinyModelBuilder};
 use chime_phonetics::ShuangpinScheme;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -217,6 +218,13 @@ enum Commands {
     ModelInitDemo {
         /// Output neural model directory.
         out_dir: PathBuf,
+    },
+    /// Call an OpenAI-compatible remote LLM for selected-text rewrite, polish, or pinyin
+    /// conversion.
+    Llm {
+        /// LLM operation (`rewrite`, `polish`, or `convert-pinyin`).
+        #[command(subcommand)]
+        action: LlmAction,
     },
     /// Run the comprehensive accuracy, classical poetry, polyphone, neural, `Multi-LoRA`, and
     /// latency benchmark suite.
@@ -454,6 +462,71 @@ enum Commands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum LlmAction {
+    /// Rewrite selected text with an optional instruction.
+    Rewrite {
+        /// Text to rewrite.
+        #[arg(long)]
+        text: String,
+        /// Custom rewrite instruction (defaults to Chime's built-in polish prompt).
+        #[arg(long, default_value = "")]
+        instruction: String,
+        /// Explicit `llm.toml` path (defaults to `~/Library/Application Support/Chime/llm.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Polish selected text with Chime's default instruction.
+    Polish {
+        /// Text to polish.
+        #[arg(long)]
+        text: String,
+        /// Explicit `llm.toml` path (defaults to `~/Library/Application Support/Chime/llm.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Convert a whole-sentence pinyin buffer into natural Chinese.
+    ConvertPinyin {
+        /// Toneless pinyin (may mix English, numbers, emails, URLs, or identifiers).
+        #[arg(long)]
+        text: String,
+        /// Explicit `llm.toml` path (defaults to `~/Library/Application Support/Chime/llm.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+/// Loads an enabled `llm.toml` from an explicit path or the default location.
+///
+/// Errors never include the API key; callers can safely print them to stdout/stderr.
+fn llm_client(config: Option<PathBuf>) -> Result<LlmClient> {
+    let path = config.unwrap_or_else(LlmConfig::default_path);
+    let cfg = LlmConfig::load(&path)
+        .with_context(|| format!("failed to load LLM config from {}", path.display()))?;
+    if !cfg.enabled {
+        anyhow::bail!("LLM is disabled in {} (set enabled = true)", path.display());
+    }
+    LlmClient::new(cfg).with_context(|| format!("invalid LLM config in {}", path.display()))
+}
+
+fn run_llm_action(action: LlmAction) -> Result<String> {
+    match action {
+        LlmAction::Rewrite {
+            text,
+            instruction,
+            config,
+        } => llm_client(config)?
+            .rewrite(&text, &instruction, &[])
+            .context("LLM rewrite failed"),
+        LlmAction::Polish { text, config } => llm_client(config)?
+            .polish(&text)
+            .context("LLM polish failed"),
+        LlmAction::ConvertPinyin { text, config } => llm_client(config)?
+            .convert_pinyin(&text)
+            .context("LLM pinyin conversion failed"),
+    }
+}
+
 #[derive(Debug)]
 struct SyncNeuralAdapter {
     inner: AsyncRerankHandle,
@@ -505,6 +578,10 @@ fn main() -> Result<()> {
     let mut stdout = io::stdout().lock();
 
     match cli.command {
+        Commands::Llm { action } => {
+            let output = run_llm_action(action)?;
+            writeln!(stdout, "{output}")?;
+        }
         Commands::Decode {
             input,
             scheme,

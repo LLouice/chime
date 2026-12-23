@@ -20,6 +20,7 @@ chime-decoder = { workspace = true }
 chime-lexicon = { workspace = true }
 chime-neural = { workspace = true }
 chime-phonetics = { workspace = true }
+chime-llm = { workspace = true }
 chime-rewrite = { workspace = true }
 chime-voice = { workspace = true }
 clap = { workspace = true }

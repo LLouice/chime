@@ -94,6 +94,14 @@ public final class ChimeInputController: IMKInputController {
         autoCorrectItem.target = self
         menu.addItem(autoCorrectItem)
 
+        let aiPolishItem = NSMenuItem(
+            title: "AI 润色选中文本",
+            action: #selector(aiPolishSelectedText(_:)),
+            keyEquivalent: ""
+        )
+        aiPolishItem.target = self
+        menu.addItem(aiPolishItem)
+
         let lastVoice = MainActor.assumeIsolated { ChimeVoiceController.shared.lastCompletedTranscript }
         if !lastVoice.isEmpty {
             let copyVoiceItem = NSMenuItem(
@@ -202,6 +210,18 @@ public final class ChimeInputController: IMKInputController {
             guard !text.isEmpty else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
+        }
+    }
+
+    @objc public func aiPolishSelectedText(_ sender: Any?) {
+        let key = ObjectIdentifier(self)
+        // `IMKTextInput` is main-thread confined but not annotated Sendable; mirror activateServer().
+        nonisolated(unsafe) let fallbackClient = self.client()
+        MainActor.assumeIsolated {
+            LLMRewriteController.shared.present(
+                controllerKey: key,
+                fallbackClient: fallbackClient
+            )
         }
     }
 

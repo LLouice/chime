@@ -208,6 +208,17 @@ char *chime_voice_polish_text(
 char *chime_runtime_counters_json(ChimeEngineHandle *engine);
 bool chime_has_pending_async_work(ChimeEngineHandle *engine, uint64_t session_id);
 
+char *chime_llm_status_json(const char *config_path);
+char *chime_llm_rewrite(
+    const char *selected_text,
+    const char *instruction,
+    const char *config_path
+);
+char *chime_llm_convert_pinyin(
+    const char *pinyin,
+    const char *config_path
+);
+
 void chime_string_free(char *ptr);
 
 #ifdef __cplusplus

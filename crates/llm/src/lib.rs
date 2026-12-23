@@ -31,24 +31,26 @@ pub const DEFAULT_REWRITE_INSTRUCTION: &str =
     "请润色这段文字，使表达更自然、清晰、简洁，保持原意、事实、专有名词和语言不变。";
 
 /// System prompt for selected-text rewriting/polishing.
-pub const REWRITE_SYSTEM_PROMPT: &str = "\
+pub const REWRITE_SYSTEM_PROMPT: &str =
+    "\
 You are Chime's precise writing assistant. Rewrite the user's selected text according to the \
-instruction. Preserve the original meaning, facts, names, numbers, URLs, code identifiers, and \
-language unless the instruction explicitly asks for a translation or a different style. Output \
-ONLY the rewritten text: no explanation, no quotes, and no Markdown fences.";
+     instruction. Preserve the original meaning, facts, names, numbers, URLs, code identifiers, \
+     and language unless the instruction explicitly asks for a translation or a different style. \
+     Output ONLY the rewritten text: no explanation, no quotes, and no Markdown fences.";
 
 /// System prompt for whole-sentence pinyin conversion (borrowed from the proven DS Input prompt).
-pub const PINYIN_SYSTEM_PROMPT: &str = "\
+pub const PINYIN_SYSTEM_PROMPT: &str =
+    "\
 Convert toneless Hanyu Pinyin into the single most natural Chinese sentence. The input may MIX \
-pinyin with English words, numbers, emails, URLs, and code identifiers: convert the pinyin parts \
-to Chinese and keep the non-pinyin parts verbatim. Use spaces and context to tell pinyin from \
-English; an apostrophe only marks a pinyin syllable boundary (xi'an = 西安).
+     pinyin with English words, numbers, emails, URLs, and code identifiers: convert the pinyin \
+     parts to Chinese and keep the non-pinyin parts verbatim. Use spaces and context to tell \
+     pinyin from English; an apostrophe only marks a pinyin syllable boundary (xi'an = 西安).
 Rules:
 - Output ONLY the result: no explanation, quotes, extra whitespace, or alternatives.
 - Convert pinyin to Chinese; keep English words, numbers, emails, URLs, and code identifiers \
-exactly as written.
+     exactly as written.
 - Use full-width Chinese punctuation amid Chinese; keep ASCII punctuation inside English and \
-identifiers.
+     identifiers.
 - Example: \"wo yong python xie daima\" -> \"我用python写代码\".
 - If the input is empty or has no pinyin, return it unchanged.";
 
@@ -130,8 +132,8 @@ impl LlmConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`LlmError::Io`] when the file cannot be read, [`LlmError::Toml`] for malformed TOML,
-    /// or [`LlmError::Config`] when required request fields are invalid.
+    /// Returns [`LlmError::Io`] when the file cannot be read, [`LlmError::Toml`] for malformed
+    /// TOML, or [`LlmError::Config`] when required request fields are invalid.
     pub fn load(path: &Path) -> Result<Self, LlmError> {
         let text = fs::read_to_string(path)?;
         let cfg: Self = toml::from_str(&text)?;
@@ -438,14 +440,13 @@ fn rewrite_user_prompt(selected_text: &str, instruction: &str) -> String {
 }
 
 fn extract_api_error_message(body: &str) -> String {
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
-        if let Some(message) = value
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body)
+        && let Some(message) = value
             .pointer("/error/message")
             .and_then(serde_json::Value::as_str)
             .or_else(|| value.get("error").and_then(serde_json::Value::as_str))
-        {
-            return message.trim().to_string();
-        }
+    {
+        return message.trim().to_string();
     }
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -458,19 +459,19 @@ fn extract_api_error_message(body: &str) -> String {
 /// Removes surrounding whitespace, one layer of matching quotes, and a wrapping Markdown fence.
 fn sanitize_output(raw: &str) -> String {
     let mut text = raw.trim();
-    if text.starts_with("```") {
-        if let Some(first_newline) = text.find('\n') {
-            let after = &text[first_newline + 1..];
-            if let Some(end) = after.rfind("```") {
-                text = after[..end].trim();
-            }
+    if text.starts_with("```")
+        && let Some(first_newline) = text.find('\n')
+    {
+        let after = &text[first_newline + 1..];
+        if let Some(end) = after.rfind("```") {
+            text = after[..end].trim();
         }
     }
     for (open, close) in [("\"", "\""), ("“", "”"), ("'", "'")] {
-        if let Some(rest) = text.strip_prefix(open) {
-            if let Some(inner) = rest.strip_suffix(close) {
-                text = inner.trim();
-            }
+        if let Some(rest) = text.strip_prefix(open)
+            && let Some(inner) = rest.strip_suffix(close)
+        {
+            text = inner.trim();
         }
     }
     text.trim().to_string()
@@ -478,12 +479,13 @@ fn sanitize_output(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::{
         io::{Read, Write},
         net::TcpListener,
         thread::{self, JoinHandle},
     };
+
+    use super::*;
 
     fn mock_server(status: u16, body: &'static str) -> (String, JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
@@ -493,7 +495,8 @@ mod tests {
             let request = read_http_request(&mut stream);
             let reason = if status == 200 { "OK" } else { "Error" };
             let response = format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: \
+                 {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             stream

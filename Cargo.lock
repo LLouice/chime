@@ -139,6 +139,7 @@ dependencies = [
  "chime-core",
  "chime-decoder",
  "chime-lexicon",
+ "chime-llm",
  "chime-neural",
  "chime-phonetics",
  "chime-rewrite",
@@ -179,10 +180,12 @@ name = "chime-ffi"
 version = "0.43.1"
 dependencies = [
  "chime-core",
+ "chime-llm",
  "chime-rewrite",
  "chime-voice",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
