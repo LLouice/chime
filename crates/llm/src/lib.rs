@@ -10,6 +10,7 @@
 //! to override it for tests or alternate deployments.
 
 use std::{
+    borrow::Cow,
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -618,7 +619,28 @@ impl LlmClient {
         text: &str,
         instruction: Option<&str>,
     ) -> Result<String, LlmError> {
-        let messages = build_task_messages(task, text, instruction.unwrap_or_default())?;
+        self.run_task_with_extra(task, text, instruction, None)
+    }
+
+    /// Runs a built-in task with an optional extra instruction appended after the task's
+    /// effective instruction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError`] for empty input or any network/API/parse failure.
+    pub fn run_task_with_extra(
+        &self,
+        task: LlmTask,
+        text: &str,
+        instruction: Option<&str>,
+        extra_instruction: Option<&str>,
+    ) -> Result<String, LlmError> {
+        let messages = build_task_messages_with_extra(
+            task,
+            text,
+            instruction.unwrap_or_default(),
+            extra_instruction,
+        )?;
         self.complete(&messages)
     }
 
@@ -659,10 +681,44 @@ impl LlmClient {
         task: LlmTask,
         text: &str,
         instruction: Option<&str>,
+        on_delta: impl FnMut(&str) -> bool,
+        should_cancel: impl Fn() -> bool,
+    ) -> Result<String, LlmError> {
+        self.run_task_stream_with_extra_and_cancel(
+            task,
+            text,
+            instruction,
+            None,
+            on_delta,
+            should_cancel,
+        )
+    }
+
+    /// Runs a built-in task using cancellable SSE streaming with an optional extra instruction.
+    ///
+    /// `extra_instruction` is appended after the task's effective instruction (default or explicit)
+    /// without replacing it. `on_delta` and `should_cancel` have the same semantics as
+    /// [`Self::run_task_stream_with_cancel`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError`] for empty input, HTTP/network failures, malformed stream chunks, or
+    /// empty content before termination.
+    pub fn run_task_stream_with_extra_and_cancel(
+        &self,
+        task: LlmTask,
+        text: &str,
+        instruction: Option<&str>,
+        extra_instruction: Option<&str>,
         mut on_delta: impl FnMut(&str) -> bool,
         should_cancel: impl Fn() -> bool,
     ) -> Result<String, LlmError> {
-        let messages = build_task_messages(task, text, instruction.unwrap_or_default())?;
+        let messages = build_task_messages_with_extra(
+            task,
+            text,
+            instruction.unwrap_or_default(),
+            extra_instruction,
+        )?;
         self.complete_stream_cancellable(messages, &mut on_delta, &should_cancel)
     }
 
@@ -689,7 +745,22 @@ impl LlmClient {
         pinyin: &str,
         context: Option<&str>,
     ) -> Result<String, LlmError> {
-        let messages = build_pinyin_messages(pinyin, context)?;
+        self.convert_pinyin_with_context_and_extra(pinyin, context, None)
+    }
+
+    /// Converts pinyin into natural Chinese with optional context and an extra instruction
+    /// appended after the base prompt instruction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError`] for empty input or any network/API/parse failure.
+    pub fn convert_pinyin_with_context_and_extra(
+        &self,
+        pinyin: &str,
+        context: Option<&str>,
+        extra_instruction: Option<&str>,
+    ) -> Result<String, LlmError> {
+        let messages = build_pinyin_messages_with_extra(pinyin, context, extra_instruction)?;
         self.complete(&messages)
     }
 
@@ -733,10 +804,33 @@ impl LlmClient {
         &self,
         pinyin: &str,
         context: Option<&str>,
+        on_delta: impl FnMut(&str) -> bool,
+        should_cancel: impl Fn() -> bool,
+    ) -> Result<String, LlmError> {
+        self.convert_pinyin_stream_with_context_and_extra(
+            pinyin,
+            context,
+            None,
+            on_delta,
+            should_cancel,
+        )
+    }
+
+    /// Converts pinyin asynchronously using cancellable SSE streaming with optional context and
+    /// an extra instruction appended after the base prompt instruction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError`] for empty input or any network/API/parse failure.
+    pub fn convert_pinyin_stream_with_context_and_extra(
+        &self,
+        pinyin: &str,
+        context: Option<&str>,
+        extra_instruction: Option<&str>,
         mut on_delta: impl FnMut(&str) -> bool,
         should_cancel: impl Fn() -> bool,
     ) -> Result<String, LlmError> {
-        let messages = build_pinyin_messages(pinyin, context)?;
+        let messages = build_pinyin_messages_with_extra(pinyin, context, extra_instruction)?;
         self.complete_stream_cancellable(messages, &mut on_delta, &should_cancel)
     }
 
@@ -961,12 +1055,26 @@ fn build_pinyin_messages(
     pinyin: &str,
     context: Option<&str>,
 ) -> Result<Vec<ChatMessage>, LlmError> {
+    build_pinyin_messages_with_extra(pinyin, context, None)
+}
+
+/// Builds pinyin conversion messages with optional surrounding context and an extra instruction
+/// appended to the user prompt when non-empty.
+///
+/// # Errors
+///
+/// Returns [`LlmError::Config`] when `pinyin` is empty.
+pub(crate) fn build_pinyin_messages_with_extra(
+    pinyin: &str,
+    context: Option<&str>,
+    extra_instruction: Option<&str>,
+) -> Result<Vec<ChatMessage>, LlmError> {
     if pinyin.trim().is_empty() {
         return Err(LlmError::Config("pinyin input is empty".to_string()));
     }
     let pinyin = pinyin.trim();
     let context = context.map(str::trim).filter(|value| !value.is_empty());
-    let user = context.map_or_else(
+    let base = context.map_or_else(
         || pinyin.to_string(),
         |context| {
             format!(
@@ -977,6 +1085,13 @@ fn build_pinyin_messages(
             )
         },
     );
+    let user = match extra_instruction
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(extra) => format!("{base}\n\n{extra}"),
+        None => base,
+    };
     Ok(vec![
         ChatMessage::new("system", PINYIN_SYSTEM_PROMPT),
         ChatMessage::new("user", user),
@@ -988,54 +1103,72 @@ fn build_task_messages(
     text: &str,
     instruction: &str,
 ) -> Result<Vec<ChatMessage>, LlmError> {
+    build_task_messages_with_extra(task, text, instruction, None)
+}
+
+/// Builds task messages with an optional extra instruction appended after the task's effective
+/// instruction (the default instruction, automatic translation direction, or explicit override).
+///
+/// # Errors
+///
+/// Returns [`LlmError::Config`] when the input text is empty.
+pub(crate) fn build_task_messages_with_extra(
+    task: LlmTask,
+    text: &str,
+    instruction: &str,
+    extra_instruction: Option<&str>,
+) -> Result<Vec<ChatMessage>, LlmError> {
     if text.trim().is_empty() {
         return Err(LlmError::Config("input text is empty".to_string()));
     }
     let instruction = instruction.trim();
-    let messages = match task {
+    let extra = extra_instruction
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let effective = match task {
         LlmTask::Rewrite => {
-            let effective = if instruction.is_empty() {
+            if instruction.is_empty() {
                 DEFAULT_REWRITE_INSTRUCTION
             } else {
                 instruction
-            };
-            vec![
-                ChatMessage::new("system", REWRITE_SYSTEM_PROMPT),
-                ChatMessage::new("user", rewrite_user_prompt(text, effective)),
-            ]
+            }
         }
-        LlmTask::Polish => vec![
-            ChatMessage::new("system", REWRITE_SYSTEM_PROMPT),
-            ChatMessage::new(
-                "user",
-                rewrite_user_prompt(text, DEFAULT_REWRITE_INSTRUCTION),
-            ),
-        ],
+        LlmTask::Polish => DEFAULT_REWRITE_INSTRUCTION,
         LlmTask::Translate => {
-            let effective = if instruction.is_empty() {
+            if instruction.is_empty() {
                 match detect_translation_target(text) {
                     TranslationTarget::Chinese => DEFAULT_TRANSLATE_TO_CHINESE_INSTRUCTION,
                     TranslationTarget::English => DEFAULT_TRANSLATE_TO_ENGLISH_INSTRUCTION,
                 }
             } else {
                 instruction
-            };
-            vec![
-                ChatMessage::new("system", TRANSLATE_SYSTEM_PROMPT),
-                ChatMessage::new("user", task_user_prompt(text, effective)),
-            ]
+            }
         }
         LlmTask::Summarize => {
-            let effective = if instruction.is_empty() {
+            if instruction.is_empty() {
                 DEFAULT_SUMMARIZE_INSTRUCTION
             } else {
                 instruction
-            };
-            vec![
-                ChatMessage::new("system", SUMMARIZE_SYSTEM_PROMPT),
-                ChatMessage::new("user", task_user_prompt(text, effective)),
-            ]
+            }
         }
+    };
+    let effective: Cow<'_, str> = match extra {
+        Some(extra) => Cow::Owned(format!("{effective}\n\n{extra}")),
+        None => Cow::Borrowed(effective),
+    };
+    let messages = match task {
+        LlmTask::Rewrite | LlmTask::Polish => vec![
+            ChatMessage::new("system", REWRITE_SYSTEM_PROMPT),
+            ChatMessage::new("user", rewrite_user_prompt(text, effective.as_ref())),
+        ],
+        LlmTask::Translate => vec![
+            ChatMessage::new("system", TRANSLATE_SYSTEM_PROMPT),
+            ChatMessage::new("user", task_user_prompt(text, effective.as_ref())),
+        ],
+        LlmTask::Summarize => vec![
+            ChatMessage::new("system", SUMMARIZE_SYSTEM_PROMPT),
+            ChatMessage::new("user", task_user_prompt(text, effective.as_ref())),
+        ],
     };
     Ok(messages)
 }
@@ -1541,6 +1674,82 @@ mod tests {
             "summarize"
         );
         assert!(LlmTask::parse("unknown").is_err());
+    }
+
+    #[test]
+    fn extra_instruction_appends_without_replacing_defaults_or_context() {
+        let extra = "Keep numbers and avoid slang.";
+
+        let polish = build_task_messages_with_extra(LlmTask::Polish, "原文", "", Some(extra))
+            .expect("polish extra");
+        assert_eq!(polish[0].content, REWRITE_SYSTEM_PROMPT);
+        assert!(polish[1].content.contains(DEFAULT_REWRITE_INSTRUCTION));
+        assert!(polish[1].content.contains(extra));
+        assert!(
+            polish[1]
+                .content
+                .find(DEFAULT_REWRITE_INSTRUCTION)
+                .is_some_and(|base| polish[1].content.find(extra).is_some_and(|e| base < e))
+        );
+
+        let translate_zh =
+            build_task_messages_with_extra(LlmTask::Translate, "Hello world", "", Some(extra))
+                .expect("translate zh extra");
+        assert_eq!(translate_zh[0].content, TRANSLATE_SYSTEM_PROMPT);
+        assert!(translate_zh[1].content.contains("Simplified Chinese"));
+        assert!(translate_zh[1].content.contains(extra));
+        let translate_en =
+            build_task_messages_with_extra(LlmTask::Translate, "你好，世界", "", Some(extra))
+                .expect("translate en extra");
+        assert!(translate_en[1].content.contains("idiomatic English"));
+        assert!(translate_en[1].content.contains(extra));
+
+        let custom =
+            build_task_messages_with_extra(LlmTask::Rewrite, "原文", "更正式", Some(extra))
+                .expect("custom plus extra");
+        assert!(custom[1].content.contains("更正式"));
+        assert!(custom[1].content.contains(extra));
+
+        let summarize =
+            build_task_messages_with_extra(LlmTask::Summarize, "很长的原文", "", Some(extra))
+                .expect("summarize extra");
+        assert_eq!(summarize[0].content, SUMMARIZE_SYSTEM_PROMPT);
+        assert!(summarize[1].content.contains(DEFAULT_SUMMARIZE_INSTRUCTION));
+        assert!(summarize[1].content.contains(extra));
+
+        let legacy = build_task_messages(LlmTask::Polish, "原文", "ignored").expect("legacy");
+        let none = build_task_messages_with_extra(LlmTask::Polish, "原文", "ignored", None)
+            .expect("none extra");
+        let blank = build_task_messages_with_extra(LlmTask::Polish, "原文", "ignored", Some("  "))
+            .expect("blank extra");
+        assert_eq!(none[0].content, legacy[0].content);
+        assert_eq!(none[1].content, legacy[1].content);
+        assert_eq!(blank[1].content, legacy[1].content);
+
+        let pinyin_extra =
+            build_pinyin_messages_with_extra("ming tian jian", Some("今天天气不错"), Some(extra))
+                .expect("pinyin extra");
+        assert_eq!(pinyin_extra[0].content, PINYIN_SYSTEM_PROMPT);
+        assert!(pinyin_extra[1].content.contains("今天天气不错"));
+        assert!(pinyin_extra[1].content.contains("ming tian jian"));
+        assert!(
+            pinyin_extra[1]
+                .content
+                .contains("Output only the converted result")
+        );
+        assert!(pinyin_extra[1].content.contains(extra));
+
+        let pinyin_no_context =
+            build_pinyin_messages_with_extra("ming tian", None, Some(extra)).expect("no context");
+        assert_eq!(
+            pinyin_no_context[1].content,
+            format!("ming tian\n\n{extra}")
+        );
+        let pinyin_legacy = build_pinyin_messages("ming tian", Some("今天")).expect("legacy");
+        let pinyin_none =
+            build_pinyin_messages_with_extra("ming tian", Some("今天"), None).expect("none");
+        assert_eq!(pinyin_none[0].content, pinyin_legacy[0].content);
+        assert_eq!(pinyin_none[1].content, pinyin_legacy[1].content);
     }
 
     #[test]

@@ -55,6 +55,10 @@ private final class RewriteActionPill: NSView {
         keyLabel.stringValue = text
     }
 
+    func setTitleText(_ text: String) {
+        titleLabel.stringValue = text
+    }
+
     private func applyAppearance() {
         if accented {
             layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.90).cgColor
@@ -93,6 +97,27 @@ public final class RewritePreviewPanel: NSPanel {
     public private(set) var currentRewrittenText: String = ""
     public private(set) var currentInstruction: String = ""
     public private(set) var isStreaming: Bool = false
+    public private(set) var alternativeCurrent: Int = 1
+    public private(set) var alternativeTotal: Int = 1
+    /// Test-visible label state for the retry/alternative pill (`重试` vs `换一个`).
+    private(set) var retryActionTitle: String = "重试"
+    private(set) var retryActionKey: String = "点击"
+    /// How the body is currently rendered; streaming/error/placeholder always stay plain.
+    private(set) var bodyPresentation: BodyPresentation = .placeholder
+    /// Test-visible scroll anchor set by the last body update.
+    private(set) var bodyScrollAnchor: BodyScrollAnchor = .bottom
+
+    enum BodyPresentation: Equatable {
+        case placeholder
+        case plain
+        case error
+        case diff
+    }
+
+    enum BodyScrollAnchor: Equatable {
+        case top
+        case bottom
+    }
 
     // MARK: - Views
 
@@ -115,6 +140,8 @@ public final class RewritePreviewPanel: NSPanel {
     private var rawPillView: NSView?
     private var retryPillView: RewriteActionPill?
     private var copyPillView: RewriteActionPill?
+    private var baseInstruction = ""
+    private var diffOriginal: String?
 
     private init() {
         super.init(
@@ -142,9 +169,14 @@ public final class RewritePreviewPanel: NSPanel {
         anchor: NSRect,
         instruction: String,
         statusText: String = "正在加载本地改写模型…",
-        showsVoiceActions: Bool = true
+        showsVoiceActions: Bool = true,
+        diffOriginal: String? = nil
     ) {
         anchorCaret = anchor
+        baseInstruction = instruction
+        self.diffOriginal = diffOriginal
+        alternativeCurrent = 1
+        alternativeTotal = 1
         currentInstruction = instruction
         currentRewrittenText = ""
         isStreaming = true
@@ -154,7 +186,7 @@ public final class RewritePreviewPanel: NSPanel {
         retryPillView?.isHidden = showsVoiceActions
         // In AI mode single-letter keys pass through to the host; buttons are click-only.
         copyPillView?.setKeyText(showsVoiceActions ? "C" : "点击")
-        retryPillView?.setKeyText("点击")
+        updateRetryPill(completed: false)
 
         let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor.origin) }) ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -212,6 +244,8 @@ public final class RewritePreviewPanel: NSPanel {
     public func beginRetry(statusText: String) {
         currentRewrittenText = ""
         isStreaming = true
+        updateRetryPill(completed: false)
+        resetAlternativePosition()
         statusDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
         telemetryLabel.stringValue = statusText
         telemetryLabel.textColor = .secondaryLabelColor
@@ -230,7 +264,8 @@ public final class RewritePreviewPanel: NSPanel {
             : 0.0
         telemetryLabel.stringValue = String(format: "完成 · %d tok · %.1f tok/s", tokensGenerated, tps)
         telemetryLabel.textColor = .secondaryLabelColor
-        applyBodyText(finalText.isEmpty ? "（未生成内容）" : finalText, isPlaceholder: finalText.isEmpty)
+        updateRetryPill(completed: true)
+        applyCompletedBody(finalText)
         scrollToBottom()
         relayoutAndOrderFront()
     }
@@ -246,6 +281,8 @@ public final class RewritePreviewPanel: NSPanel {
             telemetryLabel.stringValue = title
         }
         telemetryLabel.textColor = .systemRed
+        updateRetryPill(completed: false)
+        resetAlternativePosition()
         applyBodyText(message, isPlaceholder: false, isError: true)
         relayoutAndOrderFront()
     }
@@ -257,9 +294,50 @@ public final class RewritePreviewPanel: NSPanel {
         statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
         telemetryLabel.stringValue = String(format: "完成 · %d ms", elapsedMs)
         telemetryLabel.textColor = .secondaryLabelColor
-        applyBodyText(finalText.isEmpty ? "（未生成内容）" : finalText, isPlaceholder: finalText.isEmpty)
+        updateRetryPill(completed: true)
+        applyCompletedBody(finalText)
         scrollToBottom()
         relayoutAndOrderFront()
+    }
+
+    /// Displays a cached/cycled alternative in completed state (with inline diff when eligible).
+    public func showAlternative(text: String, elapsedMs: UInt64 = 0) {
+        currentRewrittenText = text
+        isStreaming = false
+        statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
+        if elapsedMs > 0 {
+            telemetryLabel.stringValue = String(format: "备选 · %d ms", elapsedMs)
+        } else {
+            telemetryLabel.stringValue = "备选"
+        }
+        telemetryLabel.textColor = .secondaryLabelColor
+        updateRetryPill(completed: true)
+        applyCompletedBody(text)
+        scrollToTop()
+        relayoutAndOrderFront()
+    }
+
+    /// Shows the current/total alternative position in the instruction pill when `total > 1`.
+    public func setAlternativePosition(current: Int, total: Int) {
+        let clampedTotal = max(1, total)
+        alternativeTotal = clampedTotal
+        alternativeCurrent = min(max(1, current), clampedTotal)
+        let base = baseInstruction.isEmpty ? "智能改写" : baseInstruction
+        if alternativeTotal > 1 {
+            currentInstruction = "\(base) · 备选 \(alternativeCurrent)/\(alternativeTotal)"
+        } else {
+            currentInstruction = baseInstruction
+        }
+        instructionLabel.stringValue = currentInstruction
+    }
+
+    /// Restores the base instruction label and hides the alternative counter while generating
+    /// or on failure (so stale `备选 2/2` never lingers in error/retry states).
+    private func resetAlternativePosition() {
+        alternativeCurrent = 1
+        alternativeTotal = 1
+        currentInstruction = baseInstruction
+        instructionLabel.stringValue = baseInstruction.isEmpty ? "智能改写" : baseInstruction
     }
 
     public func dismiss() {
@@ -268,6 +346,11 @@ public final class RewritePreviewPanel: NSPanel {
         anchorCaret = nil
         currentRewrittenText = ""
         currentInstruction = ""
+        baseInstruction = ""
+        diffOriginal = nil
+        alternativeCurrent = 1
+        alternativeTotal = 1
+        bodyPresentation = .placeholder
         orderOut(nil)
     }
 
@@ -526,10 +609,44 @@ public final class RewritePreviewPanel: NSPanel {
         view.heightAnchor.constraint(equalToConstant: 0.5).isActive = true
     }
 
-    private func applyBodyText(_ text: String, isPlaceholder: Bool, isError: Bool = false) {
+    private func makeParagraphStyle() -> NSMutableParagraphStyle {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 4.5
         style.lineBreakMode = .byWordWrapping
+        return style
+    }
+
+    private func updateRetryPill(completed: Bool) {
+        retryActionTitle = completed ? "换一个" : "重试"
+        retryActionKey = completed ? "⇄" : "点击"
+        retryPillView?.setKeyText(retryActionKey)
+        retryPillView?.setTitleText(retryActionTitle)
+    }
+
+    /// Completed-state body: inline diff against the original when eligible and within bounds,
+    /// otherwise plain text. Empty results keep the placeholder styling.
+    private func applyCompletedBody(_ text: String) {
+        guard !text.isEmpty else {
+            applyBodyText("（未生成内容）", isPlaceholder: true)
+            return
+        }
+        if let original = diffOriginal, !original.isEmpty,
+           let segments = LLMTextDiff.segments(original: original, revised: text),
+           !segments.isEmpty {
+            let attributed = LLMTextDiff.attributedString(
+                segments: segments,
+                font: NSFont.systemFont(ofSize: 14, weight: .regular),
+                paragraphStyle: makeParagraphStyle()
+            )
+            textView.textStorage?.setAttributedString(attributed)
+            bodyPresentation = .diff
+        } else {
+            applyBodyText(text, isPlaceholder: false)
+        }
+    }
+
+    private func applyBodyText(_ text: String, isPlaceholder: Bool, isError: Bool = false) {
+        let style = makeParagraphStyle()
         let color: NSColor = if isError {
             .systemRed
         } else if isPlaceholder {
@@ -546,9 +663,16 @@ public final class RewritePreviewPanel: NSPanel {
             ]
         )
         textView.textStorage?.setAttributedString(attributed)
+        bodyPresentation = isError ? .error : (isPlaceholder ? .placeholder : .plain)
+    }
+
+    private func scrollToTop() {
+        bodyScrollAnchor = .top
+        textView.scrollRangeToVisible(NSRange(location: 0, length: 0))
     }
 
     private func scrollToBottom() {
+        bodyScrollAnchor = .bottom
         let len = textView.string.utf16.count
         if len > 0 {
             textView.scrollRangeToVisible(NSRange(location: len, length: 0))

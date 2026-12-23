@@ -220,6 +220,13 @@ char *chime_llm_apply(
     const char *instruction,
     const char *config_path
 );
+char *chime_llm_apply_with_extra(
+    const char *task,
+    const char *text,
+    const char *instruction,
+    const char *extra_instruction,
+    const char *config_path
+);
 char *chime_llm_rewrite(
     const char *selected_text,
     const char *instruction,
@@ -232,6 +239,12 @@ char *chime_llm_convert_pinyin(
 char *chime_llm_convert_pinyin_context(
     const char *pinyin,
     const char *context,
+    const char *config_path
+);
+char *chime_llm_convert_pinyin_with_extra(
+    const char *pinyin,
+    const char *context,
+    const char *extra_instruction,
     const char *config_path
 );
 
@@ -250,9 +263,26 @@ uint64_t chime_llm_apply_stream(
     ChimeLlmStreamCallback callback,
     void *user_data
 );
+uint64_t chime_llm_apply_stream_with_extra(
+    const char *task,
+    const char *text,
+    const char *instruction,
+    const char *extra_instruction,
+    const char *config_path,
+    ChimeLlmStreamCallback callback,
+    void *user_data
+);
 uint64_t chime_llm_convert_pinyin_stream(
     const char *pinyin,
     const char *context,
+    const char *config_path,
+    ChimeLlmStreamCallback callback,
+    void *user_data
+);
+uint64_t chime_llm_convert_pinyin_stream_with_extra(
+    const char *pinyin,
+    const char *context,
+    const char *extra_instruction,
     const char *config_path,
     ChimeLlmStreamCallback callback,
     void *user_data

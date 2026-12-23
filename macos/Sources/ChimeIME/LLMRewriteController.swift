@@ -40,6 +40,45 @@ enum LLMRewriteTransition: Equatable {
     case cancelled
 }
 
+/// Pure decision for the "换一个" action (button or action hotkey) within an active session.
+enum LLMAlternativeCycleDecision: Equatable {
+    /// Show the next already-cached alternative without issuing a request.
+    case selectCached(index: Int)
+    /// Cancel the in-flight request (if any) and request a fresh alternative.
+    case requestNewAlternative
+    /// Consume the key/click without cancelling or re-requesting (non-streaming request in flight).
+    case ignore
+}
+
+/// Pure navigation policy for alternatives.
+///
+/// Streaming running requests are superseded by a fresh alternative request; a non-streaming
+/// request cannot be cancelled cleanly, so cycling while it runs is a consumed no-op. Completed
+/// results advance through cached alternatives first and only hit the model once the cache is
+/// exhausted; failed/cancelled attempts start a new request (retaining cached alternatives).
+enum LLMAlternativeCyclePolicy {
+    static func decision(
+        phase: LLMRewriteAttemptState.Phase,
+        alternativeCount: Int,
+        currentIndex: Int,
+        streamingEnabled: Bool = true
+    ) -> LLMAlternativeCycleDecision {
+        switch phase {
+        case .running:
+            return streamingEnabled ? .requestNewAlternative : .ignore
+        case .completed:
+            guard alternativeCount > 0, currentIndex >= 0 else { return .requestNewAlternative }
+            let next = currentIndex + 1
+            if next < alternativeCount {
+                return .selectCached(index: next)
+            }
+            return .requestNewAlternative
+        case .idle, .failed, .cancelled:
+            return .requestNewAlternative
+        }
+    }
+}
+
 /// Coalesces high-frequency streaming deltas into at most one preview refresh per interval.
 struct LLMStreamThrottle: Equatable {
     static let defaultMinInterval: TimeInterval = 0.05
@@ -278,6 +317,7 @@ public final class LLMRewriteController {
         let id: UUID
         let task: LLMTask
         let instruction: String?
+        let cacheKey: LLMAlternativeKey
         let controllerKey: ObjectIdentifier
         let client: IMKTextInput
         let originalRange: NSRange
@@ -285,6 +325,8 @@ public final class LLMRewriteController {
         let originalText: String
         let anchorCaret: NSRect
         var state = LLMRewriteAttemptState()
+        var alternatives: [String] = []
+        var currentAlternativeIndex: Int = 0
         var startedAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     }
 
@@ -292,6 +334,23 @@ public final class LLMRewriteController {
     private var activeTask: Task<Void, Never>?
     private var streamThrottle = LLMStreamThrottle()
     private var streamFlushTask: Task<Void, Never>?
+    private let alternativeStore = LLMAlternativeStore()
+
+    /// Whether an LLM preview session is currently active (used to gate preview hotkey cycling).
+    var hasActiveSession: Bool { activeSession != nil }
+
+    /// Test hook for seeding/inspecting the in-memory alternative cache.
+    var alternativeStoreForTesting: LLMAlternativeStore { alternativeStore }
+
+    /// Pure gate for cycling via the action hotkey while the preview panel is visible.
+    nonisolated static func shouldHandleCycleHotkey(
+        previewVisible: Bool,
+        showsVoiceActions: Bool,
+        hotkeyEligible: Bool,
+        hasActiveSession: Bool
+    ) -> Bool {
+        previewVisible && !showsVoiceActions && hotkeyEligible && hasActiveSession
+    }
 
     private init() {}
 
@@ -386,13 +445,28 @@ public final class LLMRewriteController {
         activeSession = nil
 
         let id = UUID()
+        let baseInstruction = Self.requestInstruction(instruction)
+        let cacheKey = LLMAlternativeKey(
+            task: task,
+            text: selected,
+            instruction: baseInstruction,
+            config: LLMSettingsStore.shared.config
+        )
+        let cachedAlternatives = alternativeStore.alternatives(for: cacheKey)
         var state = LLMRewriteAttemptState()
         let attempt = state.beginAttempt()
+        var alternatives: [String] = []
+        if let firstCached = cachedAlternatives.first,
+           let transition = state.finish(text: firstCached, attempt: attempt),
+           case .completed = transition {
+            alternatives = cachedAlternatives
+        }
         let initialSelection = ChimeSafeIMK.safeSelectedRange(of: client)
         activeSession = ActiveSession(
             id: id,
             task: task,
-            instruction: instruction,
+            instruction: baseInstruction,
+            cacheKey: cacheKey,
             controllerKey: controllerKey,
             client: client,
             originalRange: range,
@@ -400,6 +474,8 @@ public final class LLMRewriteController {
             originalText: selected,
             anchorCaret: anchorCaret,
             state: state,
+            alternatives: alternatives,
+            currentAlternativeIndex: 0,
             startedAt: CFAbsoluteTimeGetCurrent()
         )
 
@@ -414,16 +490,27 @@ public final class LLMRewriteController {
             self?.cancel(id: id)
         }
         panel.onRetry = { [weak self] in
-            self?.retry(id: id)
+            self?.cycleAlternative(id: id)
         }
         panel.onFollowUpVoice = nil
         panel.onInsertRawSpeech = nil
+        let diffOriginal: String? = LLMTextDiff.supportsInlineDiff(task: task) ? selected : nil
         panel.present(
             anchor: anchorCaret,
             instruction: task.panelTitle,
             statusText: task.statusText,
-            showsVoiceActions: false
+            showsVoiceActions: false,
+            diffOriginal: diffOriginal
         )
+
+        if let firstCached = alternatives.first {
+            panel.showAlternative(text: firstCached, elapsedMs: 0)
+            panel.setAlternativePosition(current: 1, total: alternatives.count)
+            llmRewriteLog.info(
+                "AI \(task.rawValue, privacy: .public) reused cached alternative 1/\(alternatives.count, privacy: .public)"
+            )
+            return
+        }
 
         startAttempt(sessionID: id, attempt: attempt)
     }
@@ -439,12 +526,26 @@ public final class LLMRewriteController {
 
     // MARK: - Attempt lifecycle
 
+    /// Normalizes the user's base instruction (nil/whitespace-only becomes nil).
+    nonisolated static func requestInstruction(_ instruction: String?) -> String? {
+        let trimmed = instruction?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Builds the exclusion-only extra instruction from existing alternatives (nil when empty).
+    nonisolated static func requestExtra(existing: [String]) -> String? {
+        let exclusion = LLMAlternativeStore.exclusionInstruction(existing: existing)
+        let trimmed = exclusion.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     private func startAttempt(sessionID: UUID, attempt: Int) {
         guard let session = activeSession, session.id == sessionID else { return }
         resetStreamThrottle()
         let task = session.task
         let text = session.originalText
         let instruction = session.instruction
+        let extraInstruction = Self.requestExtra(existing: session.alternatives)
         let startedAt = session.startedAt
         let streaming = LLMSettingsStore.shared.config.streaming
         let sessionID = sessionID
@@ -456,6 +557,7 @@ public final class LLMRewriteController {
                         task: task,
                         text: text,
                         instruction: instruction,
+                        extraInstruction: extraInstruction,
                         sessionID: sessionID,
                         attempt: attempt
                     )
@@ -470,6 +572,7 @@ public final class LLMRewriteController {
                         task: task,
                         text: text,
                         instruction: instruction,
+                        extraInstruction: extraInstruction,
                         startedAt: startedAt
                     )
                 }.value
@@ -544,19 +647,65 @@ public final class LLMRewriteController {
         }
     }
 
-    private func retry(id: UUID) {
+    /// Action-hotkey / panel-button entry: select the next cached alternative or request a fresh
+    /// one. Returns false when no AI preview session is active (e.g. voice preview panels).
+    public func handleCycleHotkey() -> Bool {
+        guard Self.shouldHandleCycleHotkey(
+            previewVisible: RewritePreviewPanel.shared.isVisible,
+            showsVoiceActions: RewritePreviewPanel.shared.showsVoiceActions,
+            hotkeyEligible: true,
+            hasActiveSession: activeSession != nil
+        ), let session = activeSession else {
+            return false
+        }
+        cycleAlternative(id: session.id)
+        return true
+    }
+
+    /// Routes the "换一个/重试" action according to the current attempt phase.
+    private func cycleAlternative(id: UUID) {
+        guard var session = activeSession, session.id == id else { return }
+        switch LLMAlternativeCyclePolicy.decision(
+            phase: session.state.phase,
+            alternativeCount: session.alternatives.count,
+            currentIndex: session.currentAlternativeIndex,
+            streamingEnabled: LLMSettingsStore.shared.config.streaming
+        ) {
+        case .ignore:
+            return
+        case .selectCached(let index):
+            guard session.alternatives.indices.contains(index) else { return }
+            session.currentAlternativeIndex = index
+            activeSession = session
+            let panel = RewritePreviewPanel.shared
+            panel.showAlternative(text: session.alternatives[index], elapsedMs: 0)
+            panel.setAlternativePosition(current: index + 1, total: session.alternatives.count)
+            llmRewriteLog.info(
+                "AI \(session.task.rawValue, privacy: .public) showing alternative \(index + 1, privacy: .public)/\(session.alternatives.count, privacy: .public)"
+            )
+        case .requestNewAlternative:
+            requestNewAlternativeAttempt(id: id)
+        }
+    }
+
+    /// Cancels any in-flight request and starts a fresh attempt, preserving cached alternatives.
+    private func requestNewAlternativeAttempt(id: UUID) {
         guard var session = activeSession, session.id == id else { return }
         if !session.state.isTerminal, session.state.requestID != 0 {
             chime_llm_cancel(session.state.requestID)
         }
         activeTask?.cancel()
         activeTask = nil
+        resetStreamThrottle()
 
         let attempt = session.state.beginAttempt()
         session.startedAt = CFAbsoluteTimeGetCurrent()
         activeSession = session
 
-        RewritePreviewPanel.shared.beginRetry(statusText: session.task.statusText)
+        let statusText = session.alternatives.isEmpty
+            ? session.task.statusText
+            : "正在生成新备选…"
+        RewritePreviewPanel.shared.beginRetry(statusText: statusText)
         startAttempt(sessionID: id, attempt: attempt)
     }
 
@@ -628,12 +777,7 @@ public final class LLMRewriteController {
                 elapsedMs: elapsedMs
             )
         case .completed(let text):
-            resetStreamThrottle()
-            activeTask = nil
-            llmRewriteLog.info(
-                "AI \(session.task.rawValue, privacy: .public) applied preview (\(text.utf16.count, privacy: .public) utf16, \(elapsedMs, privacy: .public) ms)"
-            )
-            RewritePreviewPanel.shared.markCompletedRemote(finalText: text, elapsedMs: elapsedMs)
+            didComplete(text: text, elapsedMs: elapsedMs, sessionID: session.id)
         case .failed(let message):
             resetStreamThrottle()
             activeTask = nil
@@ -729,6 +873,24 @@ public final class LLMRewriteController {
 
     // MARK: - Non-streaming completion
 
+    /// Records a completed result into the per-key alternative cache (newest-first) and shows it
+    /// as position 1/N; late completion for a superseded session is ignored.
+    private func didComplete(text: String, elapsedMs: UInt64, sessionID: UUID) {
+        guard var session = activeSession, session.id == sessionID else { return }
+        resetStreamThrottle()
+        activeTask = nil
+        let stored = alternativeStore.record(text, for: session.cacheKey)
+        session.alternatives = stored.isEmpty ? [text] : stored
+        session.currentAlternativeIndex = 0
+        activeSession = session
+        let panel = RewritePreviewPanel.shared
+        panel.markCompletedRemote(finalText: text, elapsedMs: elapsedMs)
+        panel.setAlternativePosition(current: 1, total: session.alternatives.count)
+        llmRewriteLog.info(
+            "AI \(session.task.rawValue, privacy: .public) completed (\(text.utf16.count, privacy: .public) utf16, \(elapsedMs, privacy: .public) ms, alternatives \(session.alternatives.count, privacy: .public))"
+        )
+    }
+
     private func handle(_ outcome: LLMBridgeOutcome, sessionID: UUID, attempt: Int) {
         guard var session = activeSession, session.id == sessionID else { return }
         switch outcome {
@@ -737,15 +899,7 @@ public final class LLMRewriteController {
                   case .completed(let finalText) = transition
             else { return }
             activeSession = session
-            activeTask = nil
-            resetStreamThrottle()
-            llmRewriteLog.info(
-                "AI \(session.task.rawValue, privacy: .public) completed (\(finalText.utf16.count, privacy: .public) utf16, \(elapsedMs, privacy: .public) ms)"
-            )
-            RewritePreviewPanel.shared.markCompletedRemote(
-                finalText: finalText,
-                elapsedMs: elapsedMs
-            )
+            didComplete(text: finalText, elapsedMs: elapsedMs, sessionID: sessionID)
         case .failure(let message, let elapsedMs):
             guard let transition = session.state.fail(message: message, attempt: attempt),
                   case .failed(let finalMessage) = transition
@@ -772,6 +926,7 @@ public final class LLMRewriteController {
         task: LLMTask,
         text: String,
         instruction: String?,
+        extraInstruction: String?,
         sessionID: UUID,
         attempt: Int
     ) -> LLMStreamStartResult {
@@ -787,8 +942,22 @@ public final class LLMRewriteController {
             }
         }
         let raw = Unmanaged.passRetained(context).toOpaque()
+        let extra = (extraInstruction?.isEmpty ?? true) ? nil : extraInstruction
+        let baseInstruction = (instruction?.isEmpty ?? true) ? nil : instruction
         let requestID: UInt64 = text.withCString { textC in
             if task.usesConvertPinyinFFI {
+                if let extra {
+                    return extra.withCString { extraC in
+                        chime_llm_convert_pinyin_stream_with_extra(
+                            textC,
+                            nil,
+                            extraC,
+                            nil,
+                            llmStreamCallback,
+                            raw
+                        )
+                    }
+                }
                 return chime_llm_convert_pinyin_stream(
                     textC,
                     nil,
@@ -799,8 +968,34 @@ public final class LLMRewriteController {
             }
             let ffiTask = task.ffiTask ?? "rewrite"
             return ffiTask.withCString { taskC in
-                if let instruction, !instruction.isEmpty {
-                    return instruction.withCString { instructionC in
+                if let extra {
+                    return extra.withCString { extraC in
+                        if let baseInstruction {
+                            return baseInstruction.withCString { instructionC in
+                                chime_llm_apply_stream_with_extra(
+                                    taskC,
+                                    textC,
+                                    instructionC,
+                                    extraC,
+                                    nil,
+                                    llmStreamCallback,
+                                    raw
+                                )
+                            }
+                        }
+                        return chime_llm_apply_stream_with_extra(
+                            taskC,
+                            textC,
+                            nil,
+                            extraC,
+                            nil,
+                            llmStreamCallback,
+                            raw
+                        )
+                    }
+                }
+                if let baseInstruction {
+                    return baseInstruction.withCString { instructionC in
                         chime_llm_apply_stream(taskC, textC, instructionC, nil, llmStreamCallback, raw)
                     }
                 }
@@ -823,6 +1018,7 @@ public final class LLMRewriteController {
         task: LLMTask,
         text: String,
         instruction: String?,
+        extraInstruction: String?,
         startedAt: CFAbsoluteTime
     ) -> LLMBridgeOutcome {
         let status = decode(chime_llm_status_json(nil))
@@ -832,16 +1028,42 @@ public final class LLMRewriteController {
         }
 
         let pointer: UnsafeMutablePointer<CChar>?
+        let extra = (extraInstruction?.isEmpty ?? true) ? nil : extraInstruction
+        let baseInstruction = (instruction?.isEmpty ?? true) ? nil : instruction
         if task.usesConvertPinyinFFI {
-            pointer = text.withCString { textC in
-                chime_llm_convert_pinyin(textC, nil)
+            if let extra {
+                pointer = text.withCString { textC in
+                    extra.withCString { extraC in
+                        chime_llm_convert_pinyin_with_extra(textC, nil, extraC, nil)
+                    }
+                }
+            } else {
+                pointer = text.withCString { textC in
+                    chime_llm_convert_pinyin(textC, nil)
+                }
             }
         } else {
             let ffiTask = task.ffiTask ?? "rewrite"
             pointer = text.withCString { textC in
                 ffiTask.withCString { taskC in
-                    if let instruction, !instruction.isEmpty {
-                        return instruction.withCString { instructionC in
+                    if let extra {
+                        return extra.withCString { extraC in
+                            if let baseInstruction {
+                                return baseInstruction.withCString { instructionC in
+                                    chime_llm_apply_with_extra(
+                                        taskC,
+                                        textC,
+                                        instructionC,
+                                        extraC,
+                                        nil
+                                    )
+                                }
+                            }
+                            return chime_llm_apply_with_extra(taskC, textC, nil, extraC, nil)
+                        }
+                    }
+                    if let baseInstruction {
+                        return baseInstruction.withCString { instructionC in
                             chime_llm_apply(taskC, textC, instructionC, nil)
                         }
                     }

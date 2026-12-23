@@ -502,6 +502,29 @@ pub unsafe extern "C" fn chime_llm_apply(
     instruction: *const c_char,
     config_path: *const c_char,
 ) -> *mut c_char {
+    // SAFETY: All pointers are forwarded unchanged under the caller's C-string contract.
+    unsafe { chime_llm_apply_with_extra(task, text, instruction, std::ptr::null(), config_path) }
+}
+
+/// Applies a built-in LLM task to `text` with an optional extra instruction.
+///
+/// `extra_instruction` is appended after the task's default or explicit `instruction` without
+/// replacing it; null or empty leaves the request unchanged. Returns the unified
+/// `{"ok": bool, "text": String, "error": String | null}` JSON. The returned pointer must be freed
+/// with [`crate::chime_string_free`].
+///
+/// # Safety
+///
+/// `task`, `text`, `instruction`, `extra_instruction`, and `config_path` must each be null or a
+/// valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_llm_apply_with_extra(
+    task: *const c_char,
+    text: *const c_char,
+    instruction: *const c_char,
+    extra_instruction: *const c_char,
+    config_path: *const c_char,
+) -> *mut c_char {
     guarded_json(|| {
         // SAFETY: Caller passes null or a valid C string.
         let task_raw = unsafe { opt_cstr_string(task) }.unwrap_or_default();
@@ -514,10 +537,17 @@ pub unsafe extern "C" fn chime_llm_apply(
         // SAFETY: Caller passes null or a valid C string.
         let instruction = unsafe { opt_cstr_string(instruction) };
         // SAFETY: Caller passes null or a valid C string.
+        let extra_instruction = unsafe { opt_cstr_string(extra_instruction) };
+        // SAFETY: Caller passes null or a valid C string.
         let path = unsafe { resolve_config_path(config_path) };
-        match load_enabled_client(&path)
-            .and_then(|client| client.run_task(task, &text, instruction.as_deref()))
-        {
+        match load_enabled_client(&path).and_then(|client| {
+            client.run_task_with_extra(
+                task,
+                &text,
+                instruction.as_deref(),
+                extra_instruction.as_deref(),
+            )
+        }) {
             Ok(output) => LlmFfiResponse::success(output),
             Err(err) => LlmFfiResponse::failure(friendly_error(&err, &path)),
         }
@@ -573,17 +603,10 @@ pub unsafe extern "C" fn chime_llm_convert_pinyin(
     pinyin: *const c_char,
     config_path: *const c_char,
 ) -> *mut c_char {
-    guarded_json(|| {
-        let text = unsafe { opt_cstr_string(pinyin) }.unwrap_or_default();
-        if text.trim().is_empty() {
-            return LlmFfiResponse::failure("拼音输入为空");
-        }
-        let path = unsafe { resolve_config_path(config_path) };
-        match load_enabled_client(&path).and_then(|client| client.convert_pinyin(&text)) {
-            Ok(output) => LlmFfiResponse::success(output),
-            Err(err) => LlmFfiResponse::failure(friendly_error(&err, &path)),
-        }
-    })
+    // SAFETY: All pointers are forwarded unchanged under the caller's C-string contract.
+    unsafe {
+        chime_llm_convert_pinyin_with_extra(pinyin, std::ptr::null(), std::ptr::null(), config_path)
+    }
 }
 
 /// Converts a whole-sentence pinyin buffer into natural Chinese, using optional surrounding
@@ -602,16 +625,42 @@ pub unsafe extern "C" fn chime_llm_convert_pinyin_context(
     context: *const c_char,
     config_path: *const c_char,
 ) -> *mut c_char {
+    // SAFETY: All pointers are forwarded unchanged under the caller's C-string contract.
+    unsafe { chime_llm_convert_pinyin_with_extra(pinyin, context, std::ptr::null(), config_path) }
+}
+
+/// Converts a whole-sentence pinyin buffer into natural Chinese with optional context and an
+/// extra instruction appended after the base prompt instruction.
+///
+/// `context` and `extra_instruction` may be null or empty. The returned pointer must be freed
+/// with [`crate::chime_string_free`].
+///
+/// # Safety
+///
+/// `pinyin`, `context`, `extra_instruction`, and `config_path` must each be null or a valid
+/// NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_llm_convert_pinyin_with_extra(
+    pinyin: *const c_char,
+    context: *const c_char,
+    extra_instruction: *const c_char,
+    config_path: *const c_char,
+) -> *mut c_char {
     guarded_json(|| {
         let text = unsafe { opt_cstr_string(pinyin) }.unwrap_or_default();
         if text.trim().is_empty() {
             return LlmFfiResponse::failure("拼音输入为空");
         }
         let context = unsafe { opt_cstr_string(context) };
+        let extra_instruction = unsafe { opt_cstr_string(extra_instruction) };
         let path = unsafe { resolve_config_path(config_path) };
-        match load_enabled_client(&path)
-            .and_then(|client| client.convert_pinyin_with_context(&text, context.as_deref()))
-        {
+        match load_enabled_client(&path).and_then(|client| {
+            client.convert_pinyin_with_context_and_extra(
+                &text,
+                context.as_deref(),
+                extra_instruction.as_deref(),
+            )
+        }) {
             Ok(output) => LlmFfiResponse::success(output),
             Err(err) => LlmFfiResponse::failure(friendly_error(&err, &path)),
         }
@@ -639,12 +688,48 @@ pub unsafe extern "C" fn chime_llm_apply_stream(
     callback: Option<ChimeLlmStreamCallback>,
     user_data: *mut c_void,
 ) -> u64 {
+    // SAFETY: All pointers are forwarded unchanged under the caller's C-string contract.
+    unsafe {
+        chime_llm_apply_stream_with_extra(
+            task,
+            text,
+            instruction,
+            std::ptr::null(),
+            config_path,
+            callback,
+            user_data,
+        )
+    }
+}
+
+/// Applies a built-in LLM task asynchronously using SSE streaming callbacks with an optional extra
+/// instruction appended after the task's default or explicit instruction.
+///
+/// Callback, cancellation, error-redaction, and final-event semantics match
+/// [`chime_llm_apply_stream`]; null or empty `extra_instruction` leaves the request unchanged.
+///
+/// # Safety
+///
+/// `task`, `text`, `instruction`, `extra_instruction`, and `config_path` must each be null or a
+/// valid NUL-terminated UTF-8 C string. `callback` must be null or remain callable until the final
+/// callback; `user_data` is passed through unchanged.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_llm_apply_stream_with_extra(
+    task: *const c_char,
+    text: *const c_char,
+    instruction: *const c_char,
+    extra_instruction: *const c_char,
+    config_path: *const c_char,
+    callback: Option<ChimeLlmStreamCallback>,
+    user_data: *mut c_void,
+) -> u64 {
     let Some(callback) = callback else {
         return 0;
     };
     let task_raw = unsafe { opt_cstr_string(task) }.unwrap_or_default();
     let text = unsafe { opt_cstr_string(text) }.unwrap_or_default();
     let instruction = unsafe { opt_cstr_string(instruction) };
+    let extra_instruction = unsafe { opt_cstr_string(extra_instruction) };
     let path = unsafe { resolve_config_path(config_path) };
     start_stream_request(callback, user_data, move |request_id, request, sink| {
         let (task, text) = match parse_apply_inputs(&task_raw, &text) {
@@ -659,10 +744,11 @@ pub unsafe extern "C" fn chime_llm_apply_stream(
             Err(err) => return StreamOutcome::error(friendly_error(&err, &path)),
         };
         let cancel_check = Arc::clone(&request);
-        let result = client.run_task_stream_with_cancel(
+        let result = client.run_task_stream_with_extra_and_cancel(
             task,
             &text,
             instruction.as_deref(),
+            extra_instruction.as_deref(),
             |delta| {
                 if cancel_check.is_cancelled() {
                     return false;
@@ -698,11 +784,46 @@ pub unsafe extern "C" fn chime_llm_convert_pinyin_stream(
     callback: Option<ChimeLlmStreamCallback>,
     user_data: *mut c_void,
 ) -> u64 {
+    // SAFETY: All pointers are forwarded unchanged under the caller's C-string contract.
+    unsafe {
+        chime_llm_convert_pinyin_stream_with_extra(
+            pinyin,
+            context,
+            std::ptr::null(),
+            config_path,
+            callback,
+            user_data,
+        )
+    }
+}
+
+/// Converts pinyin asynchronously using SSE streaming callbacks with optional context and an
+/// extra instruction appended after the base prompt instruction.
+///
+/// Callback, cancellation, error-redaction, and final-event semantics match
+/// [`chime_llm_convert_pinyin_stream`]; null or empty `extra_instruction` leaves the request
+/// unchanged.
+///
+/// # Safety
+///
+/// `pinyin`, `context`, `extra_instruction`, and `config_path` must each be null or a valid
+/// NUL-terminated UTF-8 C string. `callback` must be null or remain callable until the final
+/// callback; `user_data` is passed through unchanged.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_llm_convert_pinyin_stream_with_extra(
+    pinyin: *const c_char,
+    context: *const c_char,
+    extra_instruction: *const c_char,
+    config_path: *const c_char,
+    callback: Option<ChimeLlmStreamCallback>,
+    user_data: *mut c_void,
+) -> u64 {
     let Some(callback) = callback else {
         return 0;
     };
     let pinyin = unsafe { opt_cstr_string(pinyin) }.unwrap_or_default();
     let context = unsafe { opt_cstr_string(context) };
+    let extra_instruction = unsafe { opt_cstr_string(extra_instruction) };
     let path = unsafe { resolve_config_path(config_path) };
     start_stream_request(callback, user_data, move |request_id, request, sink| {
         if pinyin.trim().is_empty() {
@@ -716,9 +837,10 @@ pub unsafe extern "C" fn chime_llm_convert_pinyin_stream(
             Err(err) => return StreamOutcome::error(friendly_error(&err, &path)),
         };
         let cancel_check = Arc::clone(&request);
-        let result = client.convert_pinyin_stream_with_cancel(
+        let result = client.convert_pinyin_stream_with_context_and_extra(
             &pinyin,
             context.as_deref(),
+            extra_instruction.as_deref(),
             |delta| {
                 if cancel_check.is_cancelled() {
                     return false;
@@ -1670,6 +1792,110 @@ mod tests {
         assert_eq!(finals[0].request_id, request_id);
         assert_eq!(finals[0].status, STREAM_STATUS_OK);
         assert_eq!(finals[0].text, "纯JSON结果");
+        assert!(events.iter().all(|e| e.request_id == request_id));
+    }
+
+    #[test]
+    fn apply_with_extra_appends_extra_after_default_instruction() {
+        let extra = "不要使用感叹号";
+        let (base_url, server) =
+            mock_chat_server(r#"{"choices":[{"message":{"content":"润色结果"}}]}"#);
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-test\"\n"
+        ));
+        let task = CString::new("polish").expect("task");
+        let text = CString::new("原文").expect("text");
+        let extra_instruction = CString::new(extra).expect("extra");
+        let ptr = unsafe {
+            chime_llm_apply_with_extra(
+                task.as_ptr(),
+                text.as_ptr(),
+                std::ptr::null(),
+                extra_instruction.as_ptr(),
+                c_path.as_ptr(),
+            )
+        };
+        let request = server.join().expect("join");
+        let value = call_json(ptr);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["text"], "润色结果");
+        assert!(request.contains(chime_llm::DEFAULT_REWRITE_INSTRUCTION));
+        assert!(request.contains(extra));
+    }
+
+    #[test]
+    fn apply_stream_with_extra_keeps_instruction_and_extra_in_request() {
+        const BODY: &str =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"好\"}}]}\n\ndata: [DONE]\n\n";
+        let (base_url, server) = mock_sse_server(BODY);
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-test\"\n"
+        ));
+        let task = CString::new("rewrite").expect("task");
+        let text = CString::new("原文").expect("text");
+        let instruction = CString::new("更正式").expect("instruction");
+        let extra_instruction = CString::new("保留专有名词").expect("extra");
+        let collector = StreamCollector::new(false);
+        let request_id = unsafe {
+            chime_llm_apply_stream_with_extra(
+                task.as_ptr(),
+                text.as_ptr(),
+                instruction.as_ptr(),
+                extra_instruction.as_ptr(),
+                c_path.as_ptr(),
+                Some(collect_callback),
+                collector.user_data(),
+            )
+        };
+        assert_ne!(request_id, 0);
+        let events = collector.wait();
+        let request = server.join().expect("join");
+        assert!(request.contains("\"stream\":true"));
+        assert!(request.contains("更正式"));
+        assert!(request.contains("保留专有名词"));
+        assert_eq!(delta_texts(&events), vec!["好"]);
+        let finals = final_events(&events);
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].status, STREAM_STATUS_OK);
+        assert_eq!(finals[0].text, "好");
+    }
+
+    #[test]
+    fn convert_pinyin_stream_with_extra_keeps_context_and_extra_in_request() {
+        const BODY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"明\"}}]}\n\ndata: \
+                            {\"choices\":[{\"delta\":{\"content\":\"天\"}}]}\n\ndata: [DONE]\n\n";
+        let (base_url, server) = mock_sse_server(BODY);
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-test\"\n"
+        ));
+        let pinyin = CString::new("ming tian jian").expect("pinyin");
+        let context = CString::new("今天天气不错").expect("context");
+        let extra_instruction = CString::new("保持简洁").expect("extra");
+        let collector = StreamCollector::new(false);
+        let request_id = unsafe {
+            chime_llm_convert_pinyin_stream_with_extra(
+                pinyin.as_ptr(),
+                context.as_ptr(),
+                extra_instruction.as_ptr(),
+                c_path.as_ptr(),
+                Some(collect_callback),
+                collector.user_data(),
+            )
+        };
+        assert_ne!(request_id, 0);
+        let events = collector.wait();
+        let request = server.join().expect("join");
+        assert!(request.contains("\"stream\":true"));
+        assert!(request.contains("Convert toneless Hanyu Pinyin"));
+        assert!(request.contains("今天天气不错"));
+        assert!(request.contains("ming tian jian"));
+        assert!(request.contains("Output only the converted result"));
+        assert!(request.contains("保持简洁"));
+        assert_eq!(delta_texts(&events), vec!["明", "天"]);
+        let finals = final_events(&events);
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].status, STREAM_STATUS_OK);
+        assert_eq!(finals[0].text, "明天");
         assert!(events.iter().all(|e| e.request_id == request_id));
     }
 }

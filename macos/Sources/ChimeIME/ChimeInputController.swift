@@ -480,6 +480,17 @@ public final class ChimeInputController: IMKInputController {
                     break // arming canceled; hotkey opens the palette below
                 }
             } else if RewritePreviewPanel.shared.isVisible {
+                // Action hotkey while an AI preview is visible cycles/requests alternatives
+                // before the preview pass-through path can dismiss it and reopen the palette.
+                if LLMRewriteController.shouldHandleCycleHotkey(
+                    previewVisible: true,
+                    showsVoiceActions: RewritePreviewPanel.shared.showsVoiceActions,
+                    hotkeyEligible: hotkeyEligible,
+                    hasActiveSession: LLMRewriteController.shared.hasActiveSession
+                ), LLMRewriteController.shared.handleCycleHotkey() {
+                    AIActionPalettePanel.shared.dismiss()
+                    return true
+                }
                 let previewConsumed = RewritePreviewPanel.shared.handleKeyDown(
                     keyCode: keyCode,
                     chars: input.charactersIgnoringModifiers,

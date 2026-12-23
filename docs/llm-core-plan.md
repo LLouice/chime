@@ -149,14 +149,22 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 
 ## 安装状态与回滚说明（2026-12-24；为解锁后真机验证覆盖）
 
-- 当前 `~/Library/Input Methods/Chime.app` 为最新 M1a+M1b 构建（`341adcc` + 上述提交顺序补修；2026-12-24 02:08:37 安装，二进制 SHA-256 `e71d6ef5…` 与 `dist/Chime.app` 一致，PID 12941 运行中）；当前输入源已切到 `app.tyrchen.inputmethod.Chime.Pinyin`。
+- 当前 `~/Library/Input Methods/Chime.app` 为最新 M1a+M1b+M2a 构建（2026-12-24 02:24:20 安装，二进制 SHA-256 `0cee556b…` 与 `dist/Chime.app` 一致，PID 33077 运行中）；当前输入源已切到 `app.tyrchen.inputmethod.Chime.Pinyin`。
 - 覆盖原因：总体目标原要求不覆盖已安装 App，但为解锁后直接在真机验证 M1a（Option+Return 胶囊/流式）与 M1b（自动整句 Tab 上屏），经前序授权保留最新构建安装；官方 `v0.43.1` 与 M0 备份均在 `~/Library/Application Support/Chime/backups/`，可一键回滚：
   `ditto "$HOME/Library/Application Support/Chime/backups/Chime-v0.43.1-official-20261224.app" "$HOME/Library/Input Methods/Chime.app"`（重启 Chime 即可）。
 - 真实配置未改：`config.toml`（1484 bytes，mtime `2026-12-23 23:23:38`）与 `llm.toml`（0600，215 bytes，mtime `2026-12-24 01:18:19`，key 未打印）均未被本次构建/安装修改。
 
+## M2a 实施结果（2026-12-24，observed；真机 UI 待补测）
+
+- 新增 `LLMTextDiff.swift`（中文字符/英文词 token 的有界 LCS diff，公共前后缀裁剪、1200 token 上限回退普通文本，equal/insert/delete 合并与属性样式）和 `LLMAlternativeStore.swift`（内存 LRU 备选缓存、newest-first、去重、4/键 24 键、生成配置签名 key，不含 api_key；exclusionInstruction 编号列表截断/去重）。
+- `LLMRewriteController`：同 key 再次触发直接展示缓存结果；`换一个`/动作热键循环缓存备选，耗尽后请求新备选；新增 ABI `chime_llm_apply_with_extra` / `chime_llm_apply_stream_with_extra` / `chime_llm_convert_pinyin_with_extra` / `chime_llm_convert_pinyin_stream_with_extra`，extra_instruction 独立追加到任务默认/用户 instruction 之后（不覆盖 polish 默认、translate 方向、summarize 约束），convert 也可带排除说明；流式 running 取消旧请求重排，非流式 running 切换 no-op 防堆积；attempt/requestID 迟到丢弃。
+- 面板：完成态 `⇄ 换一个`/失败 `点击 重试`，instruction 显示 `备选 i/n`，生成/失败重置计数；完成态 polish/rewrite 内联 diff（insert 绿色+浅绿底、delete 红色删除线），流式/错误/占位普通文本，超长回退；备选显示滚动到开头；预览热键分支先关闭动作胶囊；保留 M1a/M1b 旧行为。
+- 双盲 review（2 路）修复：Polish/Convert 丢弃排除说明、Translate/Summarize 默认指令被覆盖、备选计数错误态残留、非流式取消堆积、缓存命中长文滚到底、胶囊叠加等；验证：`cargo test -p chime-llm` 18、`cargo test -p chime-ffi --lib llm` 17、`swift test` 120（0 failures）、`cargo check/clippy/fmt`、`swift build`、`make swift-build` 通过。
+- 未覆盖：真机 diff 颜色/长文滚动/热键循环/按钮点击/真实 endpoint 备选请求待解锁补测；失败后旧备选可回退 UI、转换上下文、Keychain、多 provider、双拼自动候选仍待 M2 后续。
+
 ## 后续待办
 
-- 解锁后安装最新 `dist/Chime.app`，手测 M1a/M1b：选 Chime 输入源 → TextEdit 输入/撤销 → Option+Return 胶囊 → 2/3/4/5 任务流式预览 → Esc 取消 → 重试/复制 → 点击外部/超时关闭 → 设置页完整字段保存/测试连接；拼音停顿出现「✨ AI 整句」→ Tab 采用 → Space/数字/方向键/鼠标点候选/切换应用/双拼/安全输入无回归。
+- 解锁后（最新 M2a bundle 已装）手测 M1a/M1b/M2a：选 Chime 输入源 → TextEdit 输入/撤销 → Option+Return 胶囊 → 2/3/4/5 任务流式预览 → Esc 取消 → 换一个/备选计数/动作热键循环 → diff 颜色/滚动/点击复制 → 点击外部/超时关闭 → 设置页完整字段保存/测试连接；拼音停顿出现「✨ AI 整句」→ Tab 采用 → Space/数字/方向键/鼠标点候选/切换应用/双拼/安全输入无回归。
 - M2 补双拼转全拼自动候选、真实认证宿主回归与性能优化。
-- M2 引入 diff 预览、Keychain、缓存与防抖；语音/多宿主深度打磨。
+- M2 引入 Keychain、多 provider profile、双拼自动候选、润色风格/解释模式、个人记忆与更多识别能力；语音/多宿主深度打磨。
 - 引入更多识别/上下文能力，持续对标 UnimeType 产品特性。
