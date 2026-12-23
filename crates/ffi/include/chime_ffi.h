@@ -229,6 +229,35 @@ char *chime_llm_convert_pinyin(
     const char *pinyin,
     const char *config_path
 );
+char *chime_llm_convert_pinyin_context(
+    const char *pinyin,
+    const char *context,
+    const char *config_path
+);
+
+typedef void (*ChimeLlmStreamCallback)(
+    void *user_data,
+    uint64_t request_id,
+    int32_t kind,     // 0 = delta, 1 = final
+    int32_t status,   // 0 = ok, 1 = error, 2 = cancelled
+    const char *text  // delta chunk (kind 0) or cleaned final / error message (kind 1)
+);
+uint64_t chime_llm_apply_stream(
+    const char *task,
+    const char *text,
+    const char *instruction,
+    const char *config_path,
+    ChimeLlmStreamCallback callback,
+    void *user_data
+);
+uint64_t chime_llm_convert_pinyin_stream(
+    const char *pinyin,
+    const char *context,
+    const char *config_path,
+    ChimeLlmStreamCallback callback,
+    void *user_data
+);
+void chime_llm_cancel(uint64_t request_id);
 
 void chime_string_free(char *ptr);
 

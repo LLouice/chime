@@ -51,6 +51,10 @@ private final class RewriteActionPill: NSView {
         onClick()
     }
 
+    func setKeyText(_ text: String) {
+        keyLabel.stringValue = text
+    }
+
     private func applyAppearance() {
         if accented {
             layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.90).cgColor
@@ -82,6 +86,7 @@ public final class RewritePreviewPanel: NSPanel {
     public var onInsertRawSpeech: (() -> Void)?
     public var onCopy: ((String) -> Void)?
     public var onCancel: (() -> Void)?
+    public var onRetry: (() -> Void)?
 
     // MARK: - Observable State
 
@@ -105,8 +110,11 @@ public final class RewritePreviewPanel: NSPanel {
     private var bodyHeightConstraint: NSLayoutConstraint?
     private var anchorCaret: NSRect?
     private var preferBelowCaret = true
+    public private(set) var showsVoiceActions = true
     private var tabPillView: NSView?
     private var rawPillView: NSView?
+    private var retryPillView: RewriteActionPill?
+    private var copyPillView: RewriteActionPill?
 
     private init() {
         super.init(
@@ -140,8 +148,13 @@ public final class RewritePreviewPanel: NSPanel {
         currentInstruction = instruction
         currentRewrittenText = ""
         isStreaming = true
+        self.showsVoiceActions = showsVoiceActions
         tabPillView?.isHidden = !showsVoiceActions
         rawPillView?.isHidden = !showsVoiceActions
+        retryPillView?.isHidden = showsVoiceActions
+        // In AI mode single-letter keys pass through to the host; buttons are click-only.
+        copyPillView?.setKeyText(showsVoiceActions ? "C" : "点击")
+        retryPillView?.setKeyText("点击")
 
         let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor.origin) }) ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -156,19 +169,53 @@ public final class RewritePreviewPanel: NSPanel {
         relayoutAndOrderFront()
     }
 
-    public func updateStreaming(text: String, tokensGenerated: Int, tokensPerSecond: Double) {
+    public func updateStreaming(
+        text: String,
+        tokensGenerated: Int,
+        tokensPerSecond: Double,
+        elapsedMs: UInt64? = nil
+    ) {
         currentRewrittenText = text
         isStreaming = true
 
         statusDot.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+        let elapsedSuffix = elapsedMs.map { " · \($0) ms" } ?? ""
         if tokensPerSecond > 0.1 {
-            telemetryLabel.stringValue = String(format: "生成中 · %d tok · %.1f tok/s", tokensGenerated, tokensPerSecond)
+            telemetryLabel.stringValue = String(format: "生成中 · %d tok · %.1f tok/s", tokensGenerated, tokensPerSecond) + elapsedSuffix
         } else {
-            telemetryLabel.stringValue = "生成中 · \(tokensGenerated) tok"
+            telemetryLabel.stringValue = "生成中 · \(tokensGenerated) tok\(elapsedSuffix)"
         }
         telemetryLabel.textColor = .secondaryLabelColor
         applyBodyText(text, isPlaceholder: false)
         scrollToBottom()
+        relayoutAndOrderFront()
+    }
+
+    /// Updates a streaming preview with an explicit delta count and elapsed time (LLM path).
+    /// Avoids mislabeling UTF-16 length as token count.
+    public func updateStreamingProgress(text: String, deltaCount: Int, elapsedMs: UInt64) {
+        currentRewrittenText = text
+        isStreaming = true
+        statusDot.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+        if deltaCount > 0 {
+            telemetryLabel.stringValue = "生成中 · \(deltaCount) 段 · \(elapsedMs) ms"
+        } else {
+            telemetryLabel.stringValue = "生成中 · \(elapsedMs) ms"
+        }
+        telemetryLabel.textColor = .secondaryLabelColor
+        applyBodyText(text, isPlaceholder: false)
+        scrollToBottom()
+        relayoutAndOrderFront()
+    }
+
+    /// Clears the preview body and restarts the in-flight status for a retry of the same task.
+    public func beginRetry(statusText: String) {
+        currentRewrittenText = ""
+        isStreaming = true
+        statusDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+        telemetryLabel.stringValue = statusText
+        telemetryLabel.textColor = .secondaryLabelColor
+        applyBodyText("正在重新生成预览…", isPlaceholder: true)
         relayoutAndOrderFront()
     }
 
@@ -188,10 +235,16 @@ public final class RewritePreviewPanel: NSPanel {
         relayoutAndOrderFront()
     }
 
-    public func showError(_ message: String, title: String = "改写失败") {
+    public func showError(_ message: String, title: String = "改写失败", elapsedMs: UInt64? = nil) {
+        // Drop any partial streaming text so Enter/C can never silently submit a stale partial.
+        currentRewrittenText = ""
         isStreaming = false
         statusDot.layer?.backgroundColor = NSColor.systemRed.cgColor
-        telemetryLabel.stringValue = title
+        if let elapsedMs {
+            telemetryLabel.stringValue = "\(title) · \(elapsedMs) ms"
+        } else {
+            telemetryLabel.stringValue = title
+        }
         telemetryLabel.textColor = .systemRed
         applyBodyText(message, isPlaceholder: false, isError: true)
         relayoutAndOrderFront()
@@ -211,6 +264,7 @@ public final class RewritePreviewPanel: NSPanel {
 
     public func dismiss() {
         isStreaming = false
+        showsVoiceActions = true
         anchorCaret = nil
         currentRewrittenText = ""
         currentInstruction = ""
@@ -219,45 +273,106 @@ public final class RewritePreviewPanel: NSPanel {
 
     // MARK: - Keyboard Forwarding (Zero Focus Stealing)
 
-    /// Handles shortcut keys forwarded from `ChimeInputController` while the preview panel is visible:
-    /// - `Enter` (36 / 76): Accept & replace selected text
-    /// - `Tab` (48): Follow-up voice instruction
-    /// - `R` (15 / `"r"`): Insert raw spoken utterance instead
-    /// - `C` (8 / `"c"`): Copy rewritten text
-    /// - `Esc` (53): Cancel & dismiss
-    public func handleKeyDown(keyCode: UInt16, chars: String?) -> Bool {
-        guard isVisible else { return false }
+    /// Logical panel action resolved from a forwarded key event.
+    public enum KeyAction: Equatable, Sendable {
+        case acceptReplace
+        case followUpVoice
+        case cancel
+        case insertRawSpeech
+        case copy
+    }
+
+    /// Pure key mapping shared by `handleKeyDown` and unit tests.
+    ///
+    /// AI mode (`showsVoiceActions == false`) only consumes Esc, Enter when a non-empty result
+    /// exists, and Tab when a follow-up callback exists; printable letters pass through to the
+    /// host (retry/copy are click buttons). Voice mode keeps the original Tab/R/C semantics.
+    /// Command/Ctrl/Option chords always pass through.
+    public static func keyAction(
+        keyCode: UInt16,
+        chars: String?,
+        flags: NSEvent.ModifierFlags = [],
+        showsVoiceActions: Bool,
+        hasResult: Bool,
+        hasFollowUp: Bool
+    ) -> KeyAction? {
+        if !flags.isDisjoint(with: [.command, .control, .option]) {
+            return nil
+        }
+
+        if !showsVoiceActions {
+            switch keyCode {
+            case 53: // Escape
+                return .cancel
+            case 36, 76: // Return / Keypad Enter
+                return hasResult ? .acceptReplace : nil
+            case 48: // Tab
+                return hasFollowUp ? .followUpVoice : nil
+            default:
+                return nil
+            }
+        }
 
         switch keyCode {
         case 36, 76: // Return / Keypad Enter
-            if !currentRewrittenText.isEmpty {
-                let accepted = currentRewrittenText
-                onAcceptReplace?(accepted)
-            }
-            return true
+            return .acceptReplace
         case 48: // Tab
-            onFollowUpVoice?()
-            return true
+            return hasFollowUp ? .followUpVoice : nil
         case 53: // Escape
-            onCancel?()
-            return true
+            return .cancel
         default:
             break
         }
 
         let lower = chars?.lowercased() ?? ""
         if keyCode == 15 || lower == "r" {
-            onInsertRawSpeech?()
-            return true
+            return .insertRawSpeech
         }
         if keyCode == 8 || lower == "c" {
+            return .copy
+        }
+        return nil
+    }
+
+    /// Handles shortcut keys forwarded from `ChimeInputController` while the preview panel is visible.
+    /// Returns `false` when the key should pass through to the host app (modifier chords, letters
+    /// in AI mode, Enter with no valid result, etc.).
+    public func handleKeyDown(
+        keyCode: UInt16,
+        chars: String?,
+        flags: NSEvent.ModifierFlags = []
+    ) -> Bool {
+        guard isVisible else { return false }
+        guard let action = Self.keyAction(
+            keyCode: keyCode,
+            chars: chars,
+            flags: flags,
+            showsVoiceActions: showsVoiceActions,
+            hasResult: !currentRewrittenText.isEmpty,
+            hasFollowUp: onFollowUpVoice != nil
+        ) else {
+            return false
+        }
+
+        switch action {
+        case .acceptReplace:
+            if !currentRewrittenText.isEmpty {
+                let accepted = currentRewrittenText
+                onAcceptReplace?(accepted)
+            }
+        case .followUpVoice:
+            onFollowUpVoice?()
+        case .cancel:
+            onCancel?()
+        case .insertRawSpeech:
+            onInsertRawSpeech?()
+        case .copy:
             if !currentRewrittenText.isEmpty {
                 let text = currentRewrittenText
                 onCopy?(text)
             }
-            return true
         }
-        return false
+        return true
     }
 
     // MARK: - View Construction
@@ -351,12 +466,18 @@ public final class RewritePreviewPanel: NSPanel {
         let rawPill = RewriteActionPill(keyText: "R", titleText: "原话直出") { [weak self] in
             self?.onInsertRawSpeech?()
         }
+        let retryPill = RewriteActionPill(keyText: "点击", titleText: "重试") { [weak self] in
+            self?.onRetry?()
+        }
+        retryPill.isHidden = true
         tabPillView = tabPill
         rawPillView = rawPill
+        retryPillView = retryPill
         let copyPill = RewriteActionPill(keyText: "C", titleText: "复制") { [weak self] in
             guard let self, !self.currentRewrittenText.isEmpty else { return }
             self.onCopy?(self.currentRewrittenText)
         }
+        copyPillView = copyPill
         let escPill = RewriteActionPill(keyText: "Esc", titleText: "取消") { [weak self] in
             self?.onCancel?()
         }
@@ -365,7 +486,7 @@ public final class RewritePreviewPanel: NSPanel {
         actionBar.alignment = .centerY
         actionBar.spacing = 6
         actionBar.translatesAutoresizingMaskIntoConstraints = false
-        for pill in [enterPill, tabPill, rawPill, copyPill, escPill] {
+        for pill in [enterPill, tabPill, rawPill, retryPill, copyPill, escPill] {
             actionBar.addArrangedSubview(pill)
         }
 
@@ -480,6 +601,8 @@ public final class RewritePreviewPanel: NSPanel {
         }
 
         setFrame(NSRect(origin: NSPoint(x: originX, y: originY), size: size), display: true)
-        orderFrontRegardless()
+        if !isVisible {
+            orderFrontRegardless()
+        }
     }
 }

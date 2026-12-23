@@ -13,7 +13,11 @@ use std::{
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread,
     time::Duration,
 };
 
@@ -209,6 +213,16 @@ pub struct LlmConfig {
     pub max_tokens: u32,
     /// Total network timeout in milliseconds.
     pub timeout_ms: u64,
+    /// Whether callers should use SSE streaming previews by default.
+    pub streaming: bool,
+    /// Global AI action hotkey (`option_return`, `control_return`, `option_space`, or `none`).
+    pub action_hotkey: String,
+    /// Whether the active pinyin composition automatically offers whole-sentence conversion.
+    pub auto_pinyin: bool,
+    /// Idle delay before automatic pinyin conversion, in milliseconds (`100..=3000`).
+    pub auto_pinyin_delay_ms: u32,
+    /// Minimum active pinyin length before automatic conversion (`2..=20`).
+    pub auto_pinyin_min_chars: u32,
 }
 
 impl Default for LlmConfig {
@@ -221,6 +235,11 @@ impl Default for LlmConfig {
             temperature: 0.3,
             max_tokens: 512,
             timeout_ms: 15_000,
+            streaming: true,
+            action_hotkey: "option_return".to_string(),
+            auto_pinyin: true,
+            auto_pinyin_delay_ms: 300,
+            auto_pinyin_min_chars: 6,
         }
     }
 }
@@ -284,7 +303,9 @@ impl LlmConfig {
         Ok(())
     }
 
-    /// Validates endpoint, model, key, sampling, and timeout fields.
+    /// Validates endpoint, model, key, sampling, timeout, hotkey, and auto-pinyin fields.
+    ///
+    /// Error messages describe the invalid field and never include the API key value.
     ///
     /// # Errors
     ///
@@ -318,6 +339,26 @@ impl LlmConfig {
         if self.timeout_ms == 0 {
             return Err(LlmError::Config(
                 "timeout_ms must be greater than 0".to_string(),
+            ));
+        }
+        if !matches!(
+            self.action_hotkey.as_str(),
+            "option_return" | "control_return" | "option_space" | "none"
+        ) {
+            return Err(LlmError::Config(format!(
+                "action_hotkey must be one of option_return, control_return, option_space, none \
+                 (got {:?})",
+                self.action_hotkey
+            )));
+        }
+        if !(100..=3000).contains(&self.auto_pinyin_delay_ms) {
+            return Err(LlmError::Config(
+                "auto_pinyin_delay_ms must be between 100 and 3000".to_string(),
+            ));
+        }
+        if !(2..=20).contains(&self.auto_pinyin_min_chars) {
+            return Err(LlmError::Config(
+                "auto_pinyin_min_chars must be between 2 and 20".to_string(),
             ));
         }
         Ok(())
@@ -444,10 +485,15 @@ struct StreamDelta {
     content: Option<String>,
 }
 
+enum StreamMessage {
+    Delta(String),
+    Done(Result<String, LlmError>),
+}
+
 /// Synchronous client for an OpenAI-compatible `/chat/completions` endpoint.
 ///
 /// The client is cheap to reuse: one pooled `ureq` agent is kept per instance.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LlmClient {
     config: LlmConfig,
     agent: ureq::Agent,
@@ -598,20 +644,114 @@ impl LlmClient {
         self.complete_stream(&messages, &mut on_delta)
     }
 
+    /// Runs a built-in task using SSE streaming while polling `should_cancel` on this thread.
+    ///
+    /// The response is consumed by a background reader, so returning to the caller after
+    /// cancellation does not wait for the first SSE delta or a blocked read to finish. Works the
+    /// same as [`Self::run_task_stream`] when `should_cancel` always returns `false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError`] for empty input, HTTP/network failures, malformed stream chunks, or
+    /// empty content before termination.
+    pub fn run_task_stream_with_cancel(
+        &self,
+        task: LlmTask,
+        text: &str,
+        instruction: Option<&str>,
+        mut on_delta: impl FnMut(&str) -> bool,
+        should_cancel: impl Fn() -> bool,
+    ) -> Result<String, LlmError> {
+        let messages = build_task_messages(task, text, instruction.unwrap_or_default())?;
+        self.complete_stream_cancellable(messages, &mut on_delta, &should_cancel)
+    }
+
     /// Converts a whole-sentence pinyin buffer into natural Chinese.
     ///
     /// # Errors
     ///
     /// Returns [`LlmError`] for empty input or any network/API/parse failure.
     pub fn convert_pinyin(&self, pinyin: &str) -> Result<String, LlmError> {
-        if pinyin.trim().is_empty() {
-            return Err(LlmError::Config("pinyin input is empty".to_string()));
-        }
-        let messages = [
-            ChatMessage::new("system", PINYIN_SYSTEM_PROMPT),
-            ChatMessage::new("user", pinyin.trim()),
-        ];
+        self.convert_pinyin_with_context(pinyin, None)
+    }
+
+    /// Converts pinyin into natural Chinese, optionally using surrounding context for
+    /// disambiguation.
+    ///
+    /// The context is shown to the model but only the pinyin input is converted and returned.
+    /// Passing `None` or an empty context matches [`Self::convert_pinyin`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError`] for empty input or any network/API/parse failure.
+    pub fn convert_pinyin_with_context(
+        &self,
+        pinyin: &str,
+        context: Option<&str>,
+    ) -> Result<String, LlmError> {
+        let messages = build_pinyin_messages(pinyin, context)?;
         self.complete(&messages)
+    }
+
+    /// Convenience wrapper around [`Self::convert_pinyin_with_context`] with a required context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError`] for empty input or any network/API/parse failure.
+    pub fn convert_pinyin_context(&self, pinyin: &str, context: &str) -> Result<String, LlmError> {
+        self.convert_pinyin_with_context(pinyin, Some(context))
+    }
+
+    /// Converts pinyin into natural Chinese using SSE streaming.
+    ///
+    /// `context` is optional surrounding text used only for disambiguation. `on_delta` receives
+    /// each content fragment and returns `false` to stop reading early. The returned string is
+    /// the accumulated, sanitized output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError`] for empty input or any network/API/parse failure.
+    pub fn convert_pinyin_stream(
+        &self,
+        pinyin: &str,
+        context: Option<&str>,
+        mut on_delta: impl FnMut(&str) -> bool,
+    ) -> Result<String, LlmError> {
+        let messages = build_pinyin_messages(pinyin, context)?;
+        self.complete_stream(&messages, &mut on_delta)
+    }
+
+    /// Converts pinyin into natural Chinese using SSE streaming with cancellation polling.
+    ///
+    /// `context` is optional surrounding text used only for disambiguation. `should_cancel` is
+    /// polled on the calling thread so cancellation returns promptly even before the first delta.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError`] for empty input or any network/API/parse failure.
+    pub fn convert_pinyin_stream_with_cancel(
+        &self,
+        pinyin: &str,
+        context: Option<&str>,
+        mut on_delta: impl FnMut(&str) -> bool,
+        should_cancel: impl Fn() -> bool,
+    ) -> Result<String, LlmError> {
+        let messages = build_pinyin_messages(pinyin, context)?;
+        self.complete_stream_cancellable(messages, &mut on_delta, &should_cancel)
+    }
+
+    /// Convenience wrapper around [`Self::convert_pinyin_stream`] with a required context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError`] for empty input or any network/API/parse failure.
+    pub fn convert_pinyin_stream_with_context(
+        &self,
+        pinyin: &str,
+        context: &str,
+        on_delta: impl FnMut(&str) -> bool,
+    ) -> Result<String, LlmError> {
+        self.convert_pinyin_stream(pinyin, Some(context), on_delta)
     }
 
     fn send_chat_request(
@@ -675,9 +815,74 @@ impl LlmClient {
         messages: &[ChatMessage],
         on_delta: &mut dyn FnMut(&str) -> bool,
     ) -> Result<String, LlmError> {
+        self.read_sse_stream(messages, on_delta)
+    }
+
+    fn complete_stream_cancellable(
+        &self,
+        messages: Vec<ChatMessage>,
+        on_delta: &mut dyn FnMut(&str) -> bool,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<String, LlmError> {
+        let client = self.clone();
+        let (tx, rx) = mpsc::channel();
+        let reader = thread::Builder::new()
+            .name("chime-llm-sse-reader".to_string())
+            .spawn(move || {
+                let result = client.read_sse_stream(&messages, &mut |delta| {
+                    tx.send(StreamMessage::Delta(delta.to_string())).is_ok()
+                });
+                let _ = tx.send(StreamMessage::Done(result));
+            })
+            .map_err(|err| {
+                LlmError::Network(format!("failed to start stream reader thread: {err}"))
+            })?;
+        let mut accumulated = String::new();
+        let mut reader_done = false;
+        let result = loop {
+            if should_cancel() {
+                break finish_stream_partial(&accumulated);
+            }
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(StreamMessage::Delta(delta)) => {
+                    if should_cancel() {
+                        break finish_stream_partial(&accumulated);
+                    }
+                    accumulated.push_str(&delta);
+                    if !on_delta(&delta) || should_cancel() {
+                        break finish_stream_partial(&accumulated);
+                    }
+                }
+                Ok(StreamMessage::Done(result)) => {
+                    reader_done = true;
+                    break result;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    break Err(LlmError::Parse(
+                        "stream reader disconnected before completion".to_string(),
+                    ));
+                }
+            }
+        };
+        if reader_done {
+            let _ = reader.join();
+        } else {
+            drop(rx);
+        }
+        result
+    }
+
+    fn read_sse_stream(
+        &self,
+        messages: &[ChatMessage],
+        on_delta: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<String, LlmError> {
         let response = self.send_chat_request(messages, true)?;
         let mut reader = BufReader::new(response.into_reader());
         let mut accumulated = String::new();
+        let mut raw_fallback = String::new();
+        let mut saw_data_line = false;
         let mut line = String::new();
         loop {
             line.clear();
@@ -689,8 +894,15 @@ impl LlmClient {
             }
             let trimmed = line.trim_end_matches(['\r', '\n']);
             let Some(payload) = trimmed.strip_prefix("data:") else {
+                if !saw_data_line {
+                    raw_fallback.push_str(&line);
+                }
                 continue;
             };
+            if !saw_data_line {
+                saw_data_line = true;
+                raw_fallback.clear();
+            }
             let payload = payload.trim();
             if payload.is_empty() {
                 continue;
@@ -714,11 +926,61 @@ impl LlmClient {
             }
         }
         let cleaned = sanitize_output(&accumulated);
-        if cleaned.is_empty() {
-            return Err(LlmError::Empty);
+        if !cleaned.is_empty() {
+            return Ok(cleaned);
         }
-        Ok(cleaned)
+        if !saw_data_line {
+            let raw = raw_fallback.trim();
+            if raw.starts_with('{')
+                && let Ok(parsed) = serde_json::from_str::<ChatResponse>(raw)
+                && let Some(content) = parsed
+                    .choices
+                    .into_iter()
+                    .next()
+                    .and_then(|choice| choice.message.content)
+            {
+                let cleaned = sanitize_output(&content);
+                if !cleaned.is_empty() {
+                    return Ok(cleaned);
+                }
+            }
+        }
+        Err(LlmError::Empty)
     }
+}
+
+fn finish_stream_partial(accumulated: &str) -> Result<String, LlmError> {
+    let cleaned = sanitize_output(accumulated);
+    if cleaned.is_empty() {
+        return Err(LlmError::Empty);
+    }
+    Ok(cleaned)
+}
+
+fn build_pinyin_messages(
+    pinyin: &str,
+    context: Option<&str>,
+) -> Result<Vec<ChatMessage>, LlmError> {
+    if pinyin.trim().is_empty() {
+        return Err(LlmError::Config("pinyin input is empty".to_string()));
+    }
+    let pinyin = pinyin.trim();
+    let context = context.map(str::trim).filter(|value| !value.is_empty());
+    let user = context.map_or_else(
+        || pinyin.to_string(),
+        |context| {
+            format!(
+                "Context (surrounding text for disambiguation; do not output \
+                 it):\n{context}\n\nConvert only the pinyin input below into Chinese; keep \
+                 non-pinyin parts verbatim. Output only the converted result.\nPinyin \
+                 input:\n{pinyin}"
+            )
+        },
+    );
+    Ok(vec![
+        ChatMessage::new("system", PINYIN_SYSTEM_PROMPT),
+        ChatMessage::new("user", user),
+    ])
 }
 
 fn build_task_messages(
@@ -926,6 +1188,11 @@ mod tests {
             temperature: 0.3,
             max_tokens: 128,
             timeout_ms: 5_000,
+            streaming: true,
+            action_hotkey: "option_return".to_string(),
+            auto_pinyin: true,
+            auto_pinyin_delay_ms: 300,
+            auto_pinyin_min_chars: 6,
         }
     }
 
@@ -942,6 +1209,11 @@ mod tests {
         assert!(cfg.enabled);
         assert_eq!(cfg.model, DEFAULT_MODEL);
         assert_eq!(cfg.max_tokens, 512);
+        assert!(cfg.streaming);
+        assert_eq!(cfg.action_hotkey, "option_return");
+        assert!(cfg.auto_pinyin);
+        assert_eq!(cfg.auto_pinyin_delay_ms, 300);
+        assert_eq!(cfg.auto_pinyin_min_chars, 6);
 
         let out = dir.path().join("sub/out.toml");
         cfg.save(&out).expect("save");
@@ -951,6 +1223,109 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&out).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn config_new_fields_validate_and_errors_never_leak_key() {
+        let cfg = LlmConfig::default();
+        assert_eq!(cfg.action_hotkey, "option_return");
+        assert!(cfg.streaming);
+        assert!(cfg.auto_pinyin);
+        assert_eq!(cfg.auto_pinyin_delay_ms, 300);
+        assert_eq!(cfg.auto_pinyin_min_chars, 6);
+
+        let mut valid = LlmConfig {
+            api_key: "sk-super-secret".to_string(),
+            ..LlmConfig::default()
+        };
+        for hotkey in ["option_return", "control_return", "option_space", "none"] {
+            valid.action_hotkey = hotkey.to_string();
+            valid.validate().expect("valid hotkey");
+        }
+        valid.action_hotkey = "option_space".to_string();
+        valid.auto_pinyin_delay_ms = 100;
+        valid.auto_pinyin_min_chars = 2;
+        valid.validate().expect("lower bounds");
+        valid.auto_pinyin_delay_ms = 3000;
+        valid.auto_pinyin_min_chars = 20;
+        valid.validate().expect("upper bounds");
+
+        let cases: [(&str, LlmConfig); 6] = [
+            (
+                "action_hotkey",
+                LlmConfig {
+                    action_hotkey: "command_return".to_string(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "auto_pinyin_delay_ms",
+                LlmConfig {
+                    auto_pinyin_delay_ms: 99,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "auto_pinyin_delay_ms",
+                LlmConfig {
+                    auto_pinyin_delay_ms: 3001,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "auto_pinyin_min_chars",
+                LlmConfig {
+                    auto_pinyin_min_chars: 1,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "auto_pinyin_min_chars",
+                LlmConfig {
+                    auto_pinyin_min_chars: 21,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "api_key",
+                LlmConfig {
+                    api_key: "   ".to_string(),
+                    ..valid.clone()
+                },
+            ),
+        ];
+        for (field, candidate) in cases {
+            let message = candidate.validate().expect_err(field).to_string();
+            assert!(message.contains(field), "{message}");
+            assert!(!message.contains("sk-super-secret"), "{message}");
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("llm.toml");
+        let custom = LlmConfig {
+            enabled: true,
+            streaming: false,
+            action_hotkey: "control_return".to_string(),
+            auto_pinyin: false,
+            auto_pinyin_delay_ms: 750,
+            auto_pinyin_min_chars: 9,
+            ..valid
+        };
+        custom.save(&path).expect("save");
+        let raw = fs::read_to_string(&path).expect("read saved");
+        assert!(raw.contains("streaming = false"));
+        assert!(raw.contains("action_hotkey = \"control_return\""));
+        assert!(raw.contains("auto_pinyin = false"));
+        assert!(raw.contains("auto_pinyin_delay_ms = 750"));
+        assert!(raw.contains("auto_pinyin_min_chars = 9"));
+        let loaded = LlmConfig::load(&path).expect("reload");
+        assert_eq!(loaded, custom);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
     }
@@ -1035,6 +1410,79 @@ mod tests {
         let request = handle.join().expect("join");
         assert!(request.contains("Convert toneless Hanyu Pinyin"));
         assert!(request.contains("nihaoshijie"));
+    }
+
+    #[test]
+    fn convert_pinyin_context_includes_optional_context_and_instructions() {
+        let no_context = build_pinyin_messages("ni hao", None).expect("messages without context");
+        assert_eq!(no_context[0].content, PINYIN_SYSTEM_PROMPT);
+        assert_eq!(no_context[1].content, "ni hao");
+        let blank_context =
+            build_pinyin_messages("ni hao", Some("   ")).expect("messages blank context");
+        assert_eq!(blank_context[1].content, "ni hao");
+
+        let (base_url, handle) =
+            mock_server(200, r#"{"choices":[{"message":{"content":"明天见"}}]}"#);
+        let client = LlmClient::new(test_config(&base_url)).expect("client");
+        let output = client
+            .convert_pinyin_context("ming tian jian", "今天天气不错，")
+            .expect("convert with context");
+        assert_eq!(output, "明天见");
+        let request = handle.join().expect("join");
+        assert!(request.contains("Convert toneless Hanyu Pinyin"));
+        assert!(request.contains("今天天气不错"));
+        assert!(request.contains("ming tian jian"));
+        assert!(request.contains("Convert only the pinyin input"));
+        assert!(request.contains("Output only the converted result"));
+
+        let (base_url, handle) =
+            mock_server(200, r#"{"choices":[{"message":{"content":"再见"}}]}"#);
+        let client = LlmClient::new(test_config(&base_url)).expect("client");
+        let output = client
+            .convert_pinyin_with_context("zai jian", Some("前文"))
+            .expect("convert with context");
+        assert_eq!(output, "再见");
+        let request = handle.join().expect("join");
+        assert!(request.contains("前文"));
+        assert!(request.contains("zai jian"));
+    }
+
+    #[test]
+    fn convert_pinyin_stream_emits_deltas_and_supports_context() {
+        const BODY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"明\"}}]}\n\ndata: \
+                            {\"choices\":[{\"delta\":{\"content\":\"天\"}}]}\n\ndata: [DONE]\n\n";
+        let (base_url, handle) = mock_sse_server(BODY);
+        let client = LlmClient::new(test_config(&base_url)).expect("client");
+        let mut deltas = Vec::new();
+        let output = client
+            .convert_pinyin_stream("ming tian", Some("我们今天"), |delta| {
+                deltas.push(delta.to_string());
+                true
+            })
+            .expect("stream");
+        assert_eq!(deltas, vec!["明".to_string(), "天".to_string()]);
+        assert_eq!(output, "明天");
+        let request = handle.join().expect("join");
+        assert!(request.contains("\"stream\":true"));
+        assert!(request.contains("Convert toneless Hanyu Pinyin"));
+        assert!(request.contains("我们今天"));
+        assert!(request.contains("ming tian"));
+        assert!(request.contains("Convert only the pinyin input"));
+
+        let (base_url, handle) = mock_sse_server(BODY);
+        let client = LlmClient::new(test_config(&base_url)).expect("client");
+        let mut count = 0;
+        let output = client
+            .convert_pinyin_stream_with_context("ming tian", "", |_| {
+                count += 1;
+                false
+            })
+            .expect("stream stop early");
+        assert_eq!(count, 1);
+        assert_eq!(output, "明");
+        let request = handle.join().expect("join");
+        assert!(request.contains("ming tian"));
+        assert!(!request.contains("surrounding text for disambiguation"));
     }
 
     #[test]
@@ -1206,5 +1654,26 @@ mod tests {
             .expect_err("empty");
         assert!(matches!(err, LlmError::Empty));
         let _ = handle.join().expect("join");
+    }
+
+    #[test]
+    fn sse_streaming_falls_back_to_plain_json_response() {
+        let (base_url, handle) = mock_server(
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"\"纯JSON结果\""}}]}"#,
+        );
+        let client = LlmClient::new(test_config(&base_url)).expect("client");
+        let mut deltas = Vec::new();
+        let output = client
+            .run_task_stream(LlmTask::Polish, "原文", None, |delta| {
+                deltas.push(delta.to_string());
+                true
+            })
+            .expect("plain json fallback");
+        assert!(deltas.is_empty());
+        assert_eq!(output, "纯JSON结果");
+        let request = handle.join().expect("join");
+        assert!(request.contains("\"stream\":true"));
+        assert!(request.contains("润色"));
     }
 }

@@ -93,7 +93,12 @@ final class LLMTaskModelTests: XCTestCase {
             "model": "group/deepseek-flash-a100",
             "temperature": 0.3,
             "max_tokens": 512,
-            "timeout_ms": 15000
+            "timeout_ms": 15000,
+            "streaming": false,
+            "action_hotkey": "option_space",
+            "auto_pinyin": false,
+            "auto_pinyin_delay_ms": 450,
+            "auto_pinyin_min_chars": 8
           }
         }
         """
@@ -108,6 +113,11 @@ final class LLMTaskModelTests: XCTestCase {
         XCTAssertEqual(config.temperature, 0.3, accuracy: 0.0001)
         XCTAssertEqual(config.max_tokens, 512)
         XCTAssertEqual(config.timeout_ms, 15_000)
+        XCTAssertFalse(config.streaming)
+        XCTAssertEqual(config.action_hotkey, "option_space")
+        XCTAssertFalse(config.auto_pinyin)
+        XCTAssertEqual(config.auto_pinyin_delay_ms, 450)
+        XCTAssertEqual(config.auto_pinyin_min_chars, 8)
 
         let failed = try XCTUnwrap(
             LLMConfigCodec.decodeConfigResponse(
@@ -132,6 +142,11 @@ final class LLMTaskModelTests: XCTestCase {
         XCTAssertEqual(config.temperature, LLMConfigDTO.default.temperature, accuracy: 0.0001)
         XCTAssertEqual(config.max_tokens, LLMConfigDTO.default.max_tokens)
         XCTAssertEqual(config.timeout_ms, LLMConfigDTO.default.timeout_ms)
+        XCTAssertTrue(config.streaming)
+        XCTAssertEqual(config.action_hotkey, "option_return")
+        XCTAssertTrue(config.auto_pinyin)
+        XCTAssertEqual(config.auto_pinyin_delay_ms, 300)
+        XCTAssertEqual(config.auto_pinyin_min_chars, 6)
     }
 
     func testConfigEncodingRoundTripPreservesAllFields() throws {
@@ -142,7 +157,12 @@ final class LLMTaskModelTests: XCTestCase {
             model: "group/test-model",
             temperature: 0.7,
             max_tokens: 1024,
-            timeout_ms: 20_000
+            timeout_ms: 20_000,
+            streaming: false,
+            action_hotkey: "control_return",
+            auto_pinyin: false,
+            auto_pinyin_delay_ms: 600,
+            auto_pinyin_min_chars: 12
         )
         let json = try XCTUnwrap(LLMConfigCodec.encodeConfig(config))
         let object = try XCTUnwrap(
@@ -150,7 +170,11 @@ final class LLMTaskModelTests: XCTestCase {
         )
         XCTAssertEqual(
             Set(object.keys),
-            Set(["enabled", "base_url", "api_key", "model", "temperature", "max_tokens", "timeout_ms"])
+            Set([
+                "enabled", "base_url", "api_key", "model", "temperature", "max_tokens",
+                "timeout_ms", "streaming", "action_hotkey", "auto_pinyin",
+                "auto_pinyin_delay_ms", "auto_pinyin_min_chars"
+            ])
         )
 
         let decoded = try JSONDecoder().decode(LLMConfigDTO.self, from: Data(json.utf8))

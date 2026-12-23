@@ -620,32 +620,88 @@ struct ChimeSettingsView: View {
                         .textFieldStyle(.roundedBorder)
                 }
 
+                LabeledContent("Temperature") {
+                    TextField("0.3", value: $llmSettings.config.temperature, format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 120)
+                }
+
+                LabeledContent("Max Tokens") {
+                    TextField("512", value: $llmSettings.config.max_tokens, format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 120)
+                }
+
                 LabeledContent("网络超时 (ms)") {
                     TextField("15000", value: $llmSettings.config.timeout_ms, format: .number)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 120)
                 }
 
+                Toggle("流式预览（SSE 逐字显示结果）", isOn: $llmSettings.config.streaming)
+
+                LabeledContent("动作快捷键") {
+                    Picker("", selection: $llmSettings.config.action_hotkey) {
+                        ForEach(LLMActionHotkey.allCases) { hotkey in
+                            Text(hotkey.displayName).tag(hotkey.rawValue)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 180)
+                }
+
+                Toggle("拼音停顿后自动生成 AI 整句候选", isOn: $llmSettings.config.auto_pinyin)
+
+                LabeledContent("自动拼音延迟 (ms)") {
+                    TextField("300", value: $llmSettings.config.auto_pinyin_delay_ms, format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 120)
+                }
+                .disabled(!llmSettings.config.auto_pinyin)
+
+                LabeledContent("自动拼音最少字符数") {
+                    TextField("6", value: $llmSettings.config.auto_pinyin_min_chars, format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 120)
+                }
+                .disabled(!llmSettings.config.auto_pinyin)
+
                 HStack(spacing: 10) {
                     Button(llmSettings.isSaving ? "保存中…" : "保存 AI 配置") {
                         llmSettings.save()
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(llmSettings.isSaving || llmSettings.isLoading)
+                    .disabled(
+                        llmSettings.isSaving || llmSettings.isLoading || llmSettings.isTesting
+                    )
 
                     Button("重新载入") {
                         llmSettings.load(showReloadMessage: true)
                     }
-                    .disabled(llmSettings.isSaving || llmSettings.isLoading)
+                    .disabled(
+                        llmSettings.isSaving || llmSettings.isLoading || llmSettings.isTesting
+                    )
 
-                    if llmSettings.isLoading || llmSettings.isSaving {
+                    Button(
+                        llmSettings.isSaving
+                            ? "保存中…"
+                            : (llmSettings.isTesting ? "测试中…" : "保存并测试连接")
+                    ) {
+                        llmSettings.saveAndTest()
+                    }
+                    .disabled(
+                        llmSettings.isSaving || llmSettings.isLoading || llmSettings.isTesting
+                    )
+
+                    if llmSettings.isLoading || llmSettings.isSaving || llmSettings.isTesting {
                         ProgressView()
                             .controlSize(.small)
                     }
                     Spacer()
                 }
 
-                Text("配置独立保存在 ~/Library/Application Support/Chime/llm.toml（权限 0600），不修改 Chime 原生 config.toml；API Key 仅用于本地请求，不会写入日志。")
+                Text("配置独立保存在 ~/Library/Application Support/Chime/llm.toml（权限 0600），不修改 Chime 原生 config.toml；API Key 仅用于本地请求，不会写入日志。「保存并测试连接」会先校验并保存当前草稿，保存成功后自动发送一条短润色请求测试连接；编辑、保存或重新载入会清空上次测试结果。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -653,6 +709,12 @@ struct ChimeSettingsView: View {
                     Text(msg)
                         .font(.caption)
                         .foregroundStyle(llmSettings.statusIsError ? .orange : .secondary)
+                }
+
+                if let testMessage = llmSettings.testMessage {
+                    Text(testMessage)
+                        .font(.caption)
+                        .foregroundStyle(llmSettings.testSucceeded == false ? .orange : .secondary)
                 }
             }
 

@@ -25,6 +25,10 @@ public final class ChimeInputController: IMKInputController {
                 appBundleId: bundleId,
                 client: unsafeClient
             )
+            // Load llm.toml asynchronously on first activation so the action hotkey/settings are
+            // available without ever blocking typing; `.default` keeps Option+Return working
+            // until the disk config arrives.
+            LLMSettingsStore.shared.ensureLoaded()
             ChimeEngineBridge.shared.scheduleLiveContextAfterActivation(
                 secureInput: IsSecureEventInputEnabled()
             )
@@ -34,6 +38,7 @@ public final class ChimeInputController: IMKInputController {
     override public func deactivateServer(_ sender: Any!) {
         let key = ObjectIdentifier(self)
         MainActor.assumeIsolated {
+            AIActionPalettePanel.shared.dismiss()
             ChimeEngineBridge.shared.deactivate(controllerKey: key)
         }
         super.deactivateServer(sender)
@@ -46,14 +51,19 @@ public final class ChimeInputController: IMKInputController {
 
     override public func menu() -> NSMenu! {
         let key = ObjectIdentifier(self)
-        let (cfg, isEng, pendingUpdate): (ChimeConfigDTO, Bool, ChimeReleaseManifest?) =
-            MainActor.assumeIsolated {
-                (
-                    ChimeEngineBridge.shared.getConfig() ?? .default,
-                    ChimeEngineBridge.shared.isInlineEnglish(controllerKey: key),
-                    ChimeUpdateManager.shared.availableAppUpdate
-                )
-            }
+        let (cfg, isEng, pendingUpdate, aiPaletteTitle): (
+            ChimeConfigDTO, Bool, ChimeReleaseManifest?, String
+        ) = MainActor.assumeIsolated {
+            let hotkey = LLMActionHotkey(
+                configValue: LLMSettingsStore.shared.config.action_hotkey
+            )
+            return (
+                ChimeEngineBridge.shared.getConfig() ?? .default,
+                ChimeEngineBridge.shared.isInlineEnglish(controllerKey: key),
+                ChimeUpdateManager.shared.availableAppUpdate,
+                hotkey.paletteMenuTitle
+            )
+        }
 
         let menu = NSMenu(title: "Chime")
 
@@ -135,6 +145,15 @@ public final class ChimeInputController: IMKInputController {
         )
         aiConvertPinyinItem.target = self
         menu.addItem(aiConvertPinyinItem)
+
+        let aiPaletteItem = NSMenuItem(
+            title: aiPaletteTitle,
+            action: #selector(openAIActionPalette(_:)),
+            keyEquivalent: ""
+        )
+        aiPaletteItem.target = self
+        aiPaletteItem.toolTip = "处理选中文本或光标所在当前句：1 转换 2 润色 3 翻译 4 摘要 5 改写"
+        menu.addItem(aiPaletteItem)
 
         let lastVoice = MainActor.assumeIsolated {
             ChimeVoiceController.shared.lastCompletedTranscript
@@ -271,6 +290,70 @@ public final class ChimeInputController: IMKInputController {
         presentLLMTask(.convertPinyin)
     }
 
+    @objc public func openAIActionPalette(_ sender: Any?) {
+        let key = ObjectIdentifier(self)
+        nonisolated(unsafe) let fallbackClient = self.client()
+        MainActor.assumeIsolated {
+            guard let client = fallbackClient else {
+                let rect = ChimeEngineBridge.shared.liveCaretOrMouseRect(for: key)
+                StatusToastPanel.shared.show(
+                    badge: "请先选中文本或输入当前句",
+                    caretRect: rect
+                )
+                return
+            }
+            nonisolated(unsafe) let unsafeClient = client
+            ChimeInputController.presentAIActionPalette(
+                controllerKey: key,
+                client: unsafeClient
+            )
+        }
+    }
+
+    @MainActor
+    private static func presentAIActionPalette(
+        controllerKey: ObjectIdentifier,
+        client: IMKTextInput
+    ) {
+        ChimeEngineBridge.shared.ensureSlot(
+            controllerKey: controllerKey,
+            client: client as AnyObject
+        )
+        guard
+            let target = AITextContextExtractor.extract(
+                from: client,
+                controllerKey: controllerKey
+            )
+        else {
+            let rect = ChimeEngineBridge.shared.liveCaretOrMouseRect(for: controllerKey)
+            StatusToastPanel.shared.show(
+                badge: "请先选中文本或输入当前句",
+                caretRect: rect
+            )
+            return
+        }
+        let palette = AIActionPalettePanel.shared
+        palette.onSelect = { task in
+            guard let session = AIActionPalettePanel.shared.session else { return }
+            LLMRewriteController.shared.present(
+                task: task,
+                instruction: nil,
+                controllerKey: session.controllerKey,
+                client: session.client,
+                range: session.target.range,
+                originalText: session.target.text,
+                anchorCaret: session.target.anchorCaret
+            )
+        }
+        palette.onCancel = nil
+        palette.present(
+            target: target,
+            controllerKey: controllerKey,
+            client: client,
+            anchorCaret: target.anchorCaret
+        )
+    }
+
     private func presentLLMTask(_ task: LLMTask) {
         let key = ObjectIdentifier(self)
         // `IMKTextInput` is main-thread confined but not annotated Sendable; mirror activateServer().
@@ -349,6 +432,7 @@ public final class ChimeInputController: IMKInputController {
         }
         let key = ObjectIdentifier(self)
         nonisolated(unsafe) let unsafeClientObj = client as AnyObject
+        nonisolated(unsafe) let unsafeClient = client
         let type = input.type
         let keyCode = input.keyCode
         let flags = input.flags
@@ -364,14 +448,74 @@ public final class ChimeInputController: IMKInputController {
                 ChimeVoiceController.shared.handleFlagsChanged(keyCode: keyCode, flags: flags)
                 return false
             }
+            guard type == .keyDown else { return false }
+
+            let config = LLMSettingsStore.shared.config
+            let hotkey = LLMActionHotkey(configValue: config.action_hotkey)
+            let hotkeyEligible = AIActionHotkeyPolicy.shouldIntercept(
+                configLoaded: LLMSettingsStore.shared.isLoaded,
+                llmEnabled: config.enabled,
+                secureInput: secure,
+                isCommandShortcut: input.isCommandShortcut,
+                hasMarkedPreedit: ChimeEngineBridge.shared.hadMarkedPreedit(for: key),
+                matchesHotkey: hotkey.matches(keyCode: keyCode, flags: flags)
+            )
+
             if ChimeVoiceController.shared.isActive {
-                return ChimeVoiceController.shared.interceptKeyDown(keyCode: keyCode, flags: flags)
-            }
-            if type == .keyDown && RewritePreviewPanel.shared.isVisible {
-                return RewritePreviewPanel.shared.handleKeyDown(
+                let consumed = ChimeVoiceController.shared.interceptKeyDown(
                     keyCode: keyCode,
-                    chars: input.charactersIgnoringModifiers
+                    flags: flags
                 )
+                switch AIActionHotkeyPolicy.resolveVoiceKeyDown(
+                    hotkeyEligible: hotkeyEligible,
+                    voiceWasActive: true,
+                    voiceConsumed: consumed
+                ) {
+                case .passToVoice:
+                    return true
+                case .passthrough:
+                    return false
+                case .openPalette:
+                    break // arming canceled; hotkey opens the palette below
+                }
+            } else if RewritePreviewPanel.shared.isVisible {
+                let previewConsumed = RewritePreviewPanel.shared.handleKeyDown(
+                    keyCode: keyCode,
+                    chars: input.charactersIgnoringModifiers,
+                    flags: flags
+                )
+                if previewConsumed {
+                    return true
+                }
+                // AI preview only owns Esc/Enter-with-result; let typing and Command shortcuts
+                // continue through untouched. No-op for voice previews without an LLM session.
+                LLMRewriteController.shared.dismissForPassthrough()
+            }
+
+            let palette = AIActionPalettePanel.shared
+            if palette.isVisible {
+                if hotkey.matches(keyCode: keyCode, flags: flags) {
+                    palette.dismiss()
+                    return true
+                }
+                if palette.handleKeyDown(
+                    keyCode: keyCode,
+                    chars: input.charactersIgnoringModifiers,
+                    flags: flags
+                ) {
+                    return true
+                }
+                // Non-matching keys close the palette and pass straight through untouched.
+                palette.dismiss()
+                return false
+            }
+
+            if hotkeyEligible {
+                ChimeInputController.presentAIActionPalette(
+                    controllerKey: key,
+                    client: unsafeClient
+                )
+                return true
             }
             return false
         }

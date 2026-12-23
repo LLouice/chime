@@ -5,14 +5,189 @@
 //! must release it via `chime_string_free`. Errors never contain the API key.
 
 use std::{
-    ffi::{CStr, c_char},
+    collections::HashMap,
+    ffi::{CStr, CString, c_char, c_void},
     path::{Path, PathBuf},
+    sync::{
+        Arc, LazyLock, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
 };
 
 use chime_llm::{LlmClient, LlmConfig, LlmError, LlmTask};
 use serde::Serialize;
 
 use crate::{encode_json, ffi_guard};
+
+/// Callback invoked for each streaming LLM request.
+///
+/// `kind` is `0` for an incremental delta and `1` for the final event, which is delivered exactly
+/// once per request. `status` is `0` for success, `1` for error, and `2` for cancellation.
+/// `text` is a delta chunk for kind `0`, or the cleaned final result / Chinese error message for
+/// kind `1`; the pointer is valid only for the duration of the callback.
+pub type ChimeLlmStreamCallback = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    request_id: u64,
+    kind: i32,
+    status: i32,
+    text: *const c_char,
+);
+
+const STREAM_KIND_DELTA: i32 = 0;
+const STREAM_KIND_FINAL: i32 = 1;
+const STREAM_STATUS_OK: i32 = 0;
+const STREAM_STATUS_ERROR: i32 = 1;
+const STREAM_STATUS_CANCELLED: i32 = 2;
+
+#[derive(Debug, Default)]
+struct StreamRequest {
+    cancelled: AtomicBool,
+}
+
+impl StreamRequest {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StreamSink {
+    callback: ChimeLlmStreamCallback,
+    user_data: *mut c_void,
+}
+
+// SAFETY: `user_data` is an opaque caller-owned pointer that is only passed back to `callback`.
+unsafe impl Send for StreamSink {}
+
+struct StreamOutcome {
+    status: i32,
+    text: String,
+}
+
+impl StreamOutcome {
+    fn ok(text: impl Into<String>) -> Self {
+        Self {
+            status: STREAM_STATUS_OK,
+            text: text.into(),
+        }
+    }
+
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            status: STREAM_STATUS_ERROR,
+            text: message.into(),
+        }
+    }
+
+    fn cancelled(text: impl Into<String>) -> Self {
+        Self {
+            status: STREAM_STATUS_CANCELLED,
+            text: text.into(),
+        }
+    }
+}
+
+static STREAM_REGISTRY: LazyLock<Mutex<HashMap<u64, Arc<StreamRequest>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_STREAM_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+fn lock_stream_registry() -> MutexGuard<'static, HashMap<u64, Arc<StreamRequest>>> {
+    STREAM_REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn next_stream_request_id() -> u64 {
+    loop {
+        let id = NEXT_STREAM_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+fn emit_stream_event(sink: StreamSink, request_id: u64, kind: i32, status: i32, text: &str) {
+    let c_text = CString::new(text.replace('\0', "")).unwrap_or_else(|_| CString::default());
+    ffi_guard((), || {
+        // SAFETY: Callback and user_data are supplied by the caller and valid for the request.
+        unsafe {
+            (sink.callback)(sink.user_data, request_id, kind, status, c_text.as_ptr());
+        }
+    });
+}
+
+fn finish_stream_request(
+    request_id: u64,
+    request: &StreamRequest,
+    sink: StreamSink,
+    outcome: StreamOutcome,
+) {
+    let cancelled = {
+        let mut registry = lock_stream_registry();
+        registry.remove(&request_id);
+        request.is_cancelled()
+    };
+    if cancelled {
+        let text = if outcome.status == STREAM_STATUS_OK {
+            outcome.text
+        } else {
+            String::new()
+        };
+        emit_stream_event(
+            sink,
+            request_id,
+            STREAM_KIND_FINAL,
+            STREAM_STATUS_CANCELLED,
+            &text,
+        );
+    } else {
+        emit_stream_event(
+            sink,
+            request_id,
+            STREAM_KIND_FINAL,
+            outcome.status,
+            &outcome.text,
+        );
+    }
+}
+
+fn start_stream_request(
+    callback: ChimeLlmStreamCallback,
+    user_data: *mut c_void,
+    job: impl FnOnce(u64, Arc<StreamRequest>, StreamSink) -> StreamOutcome + Send + 'static,
+) -> u64 {
+    let request_id = next_stream_request_id();
+    let request = Arc::new(StreamRequest::default());
+    lock_stream_registry().insert(request_id, Arc::clone(&request));
+    let sink = StreamSink {
+        callback,
+        user_data,
+    };
+    let spawn_result = thread::Builder::new()
+        .name(format!("chime-llm-stream-{request_id}"))
+        .spawn(move || {
+            let outcome = ffi_guard(StreamOutcome::error("AI 内部错误"), || {
+                job(request_id, Arc::clone(&request), sink)
+            });
+            finish_stream_request(request_id, &request, sink, outcome);
+        });
+    if let Err(err) = spawn_result {
+        lock_stream_registry().remove(&request_id);
+        emit_stream_event(
+            sink,
+            request_id,
+            STREAM_KIND_FINAL,
+            STREAM_STATUS_ERROR,
+            &format!("AI 请求线程启动失败：{err}"),
+        );
+    }
+    request_id
+}
 
 /// Unified JSON payload returned by every `chime_llm_*` function.
 #[derive(Debug, Serialize)]
@@ -178,6 +353,27 @@ fn status_response(path: &Path) -> LlmFfiResponse {
     }
 }
 
+fn parse_apply_inputs(task_raw: &str, text: &str) -> Result<(LlmTask, String), String> {
+    if task_raw.trim().is_empty() {
+        return Err("任务类型为空".to_string());
+    }
+    let Ok(task) = LlmTask::parse(task_raw) else {
+        return Err(format!(
+            "不支持的任务类型：{}（支持 rewrite、polish、translate、summarize）",
+            task_raw.trim()
+        ));
+    };
+    if text.trim().is_empty() {
+        let message = match task {
+            LlmTask::Translate => "请先选中要翻译的文本",
+            LlmTask::Summarize => "请先选中要总结的文本",
+            LlmTask::Rewrite | LlmTask::Polish => "请先选中要润色的文本",
+        };
+        return Err(message.to_string());
+    }
+    Ok((task, text.to_string()))
+}
+
 /// Runs `build` inside the FFI panic boundary and serializes its response. The fallback is
 /// allocated only after a panic, so the happy path performs exactly one heap allocation.
 fn guarded_json_with<T: Serialize>(
@@ -309,25 +505,12 @@ pub unsafe extern "C" fn chime_llm_apply(
     guarded_json(|| {
         // SAFETY: Caller passes null or a valid C string.
         let task_raw = unsafe { opt_cstr_string(task) }.unwrap_or_default();
-        if task_raw.trim().is_empty() {
-            return LlmFfiResponse::failure("任务类型为空");
-        }
-        let Ok(task) = LlmTask::parse(&task_raw) else {
-            return LlmFfiResponse::failure(format!(
-                "不支持的任务类型：{}（支持 rewrite、polish、translate、summarize）",
-                task_raw.trim()
-            ));
-        };
         // SAFETY: Caller passes null or a valid C string.
         let text = unsafe { opt_cstr_string(text) }.unwrap_or_default();
-        if text.trim().is_empty() {
-            let message = match task {
-                LlmTask::Translate => "请先选中要翻译的文本",
-                LlmTask::Summarize => "请先选中要总结的文本",
-                LlmTask::Rewrite | LlmTask::Polish => "请先选中要润色的文本",
-            };
-            return LlmFfiResponse::failure(message);
-        }
+        let (task, text) = match parse_apply_inputs(&task_raw, &text) {
+            Ok(parsed) => parsed,
+            Err(message) => return LlmFfiResponse::failure(message),
+        };
         // SAFETY: Caller passes null or a valid C string.
         let instruction = unsafe { opt_cstr_string(instruction) };
         // SAFETY: Caller passes null or a valid C string.
@@ -403,13 +586,181 @@ pub unsafe extern "C" fn chime_llm_convert_pinyin(
     })
 }
 
+/// Converts a whole-sentence pinyin buffer into natural Chinese, using optional surrounding
+/// context for disambiguation.
+///
+/// `context` may be null or empty; only the pinyin input is converted and returned. The
+/// returned pointer must be freed with [`crate::chime_string_free`].
+///
+/// # Safety
+///
+/// `pinyin`, `context`, and `config_path` must each be null or a valid NUL-terminated UTF-8 C
+/// string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_llm_convert_pinyin_context(
+    pinyin: *const c_char,
+    context: *const c_char,
+    config_path: *const c_char,
+) -> *mut c_char {
+    guarded_json(|| {
+        let text = unsafe { opt_cstr_string(pinyin) }.unwrap_or_default();
+        if text.trim().is_empty() {
+            return LlmFfiResponse::failure("拼音输入为空");
+        }
+        let context = unsafe { opt_cstr_string(context) };
+        let path = unsafe { resolve_config_path(config_path) };
+        match load_enabled_client(&path)
+            .and_then(|client| client.convert_pinyin_with_context(&text, context.as_deref()))
+        {
+            Ok(output) => LlmFfiResponse::success(output),
+            Err(err) => LlmFfiResponse::failure(friendly_error(&err, &path)),
+        }
+    })
+}
+
+/// Applies a built-in LLM task asynchronously using SSE streaming callbacks.
+///
+/// Input strings are copied before returning. Deltas are emitted with `kind = 0` and exactly one
+/// final event is emitted with `kind = 1` and `status` `0` (ok), `1` (error), or `2` (cancelled),
+/// even when loading config or starting the worker thread fails. Returns the monotonic, non-zero
+/// `request_id` accepted by [`chime_llm_cancel`], or `0` when `callback` is null.
+///
+/// # Safety
+///
+/// `task`, `text`, `instruction`, and `config_path` must each be null or a valid NUL-terminated
+/// UTF-8 C string. `callback` must be null or remain callable until the final callback; `user_data`
+/// is passed through unchanged.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_llm_apply_stream(
+    task: *const c_char,
+    text: *const c_char,
+    instruction: *const c_char,
+    config_path: *const c_char,
+    callback: Option<ChimeLlmStreamCallback>,
+    user_data: *mut c_void,
+) -> u64 {
+    let Some(callback) = callback else {
+        return 0;
+    };
+    let task_raw = unsafe { opt_cstr_string(task) }.unwrap_or_default();
+    let text = unsafe { opt_cstr_string(text) }.unwrap_or_default();
+    let instruction = unsafe { opt_cstr_string(instruction) };
+    let path = unsafe { resolve_config_path(config_path) };
+    start_stream_request(callback, user_data, move |request_id, request, sink| {
+        let (task, text) = match parse_apply_inputs(&task_raw, &text) {
+            Ok(parsed) => parsed,
+            Err(message) => return StreamOutcome::error(message),
+        };
+        if request.is_cancelled() {
+            return StreamOutcome::cancelled(String::new());
+        }
+        let client = match load_enabled_client(&path) {
+            Ok(client) => client,
+            Err(err) => return StreamOutcome::error(friendly_error(&err, &path)),
+        };
+        let cancel_check = Arc::clone(&request);
+        let result = client.run_task_stream_with_cancel(
+            task,
+            &text,
+            instruction.as_deref(),
+            |delta| {
+                if cancel_check.is_cancelled() {
+                    return false;
+                }
+                emit_stream_event(sink, request_id, STREAM_KIND_DELTA, STREAM_STATUS_OK, delta);
+                !cancel_check.is_cancelled()
+            },
+            || cancel_check.is_cancelled(),
+        );
+        match result {
+            Ok(output) => StreamOutcome::ok(output),
+            Err(err) => StreamOutcome::error(friendly_error(&err, &path)),
+        }
+    })
+}
+
+/// Converts pinyin asynchronously using SSE streaming callbacks.
+///
+/// `context` may be null or empty and is used only for disambiguation. Deltas are emitted with
+/// `kind = 0` and exactly one final event with `kind = 1` and `status` `0` (ok), `1` (error), or
+/// `2` (cancelled). Returns the non-zero `request_id`, or `0` when `callback` is null.
+///
+/// # Safety
+///
+/// `pinyin`, `context`, and `config_path` must each be null or a valid NUL-terminated UTF-8 C
+/// string. `callback` must be null or remain callable until the final callback; `user_data` is
+/// passed through unchanged.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_llm_convert_pinyin_stream(
+    pinyin: *const c_char,
+    context: *const c_char,
+    config_path: *const c_char,
+    callback: Option<ChimeLlmStreamCallback>,
+    user_data: *mut c_void,
+) -> u64 {
+    let Some(callback) = callback else {
+        return 0;
+    };
+    let pinyin = unsafe { opt_cstr_string(pinyin) }.unwrap_or_default();
+    let context = unsafe { opt_cstr_string(context) };
+    let path = unsafe { resolve_config_path(config_path) };
+    start_stream_request(callback, user_data, move |request_id, request, sink| {
+        if pinyin.trim().is_empty() {
+            return StreamOutcome::error("拼音输入为空");
+        }
+        if request.is_cancelled() {
+            return StreamOutcome::cancelled(String::new());
+        }
+        let client = match load_enabled_client(&path) {
+            Ok(client) => client,
+            Err(err) => return StreamOutcome::error(friendly_error(&err, &path)),
+        };
+        let cancel_check = Arc::clone(&request);
+        let result = client.convert_pinyin_stream_with_cancel(
+            &pinyin,
+            context.as_deref(),
+            |delta| {
+                if cancel_check.is_cancelled() {
+                    return false;
+                }
+                emit_stream_event(sink, request_id, STREAM_KIND_DELTA, STREAM_STATUS_OK, delta);
+                !cancel_check.is_cancelled()
+            },
+            || cancel_check.is_cancelled(),
+        );
+        match result {
+            Ok(output) => StreamOutcome::ok(output),
+            Err(err) => StreamOutcome::error(friendly_error(&err, &path)),
+        }
+    })
+}
+
+/// Cancels an in-flight streaming request by `request_id`.
+///
+/// Thread-safe; unknown, zero, or already-finished ids are ignored. The cancelled request still
+/// receives its single final callback with `status = 2`.
+#[unsafe(no_mangle)]
+pub extern "C" fn chime_llm_cancel(request_id: u64) {
+    if request_id == 0 {
+        return;
+    }
+    ffi_guard((), || {
+        let registry = lock_stream_registry();
+        if let Some(request) = registry.get(&request_id) {
+            request.cancel();
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
         ffi::CString,
         io::{Read, Write},
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
+        sync::mpsc,
         thread::{self, JoinHandle},
+        time::{Duration, Instant},
     };
 
     use super::*;
@@ -424,25 +775,113 @@ mod tests {
 
     /// Minimal one-shot OpenAI-compatible server so FFI tests exercise the real HTTP + JSON path
     /// without external network access.
-    fn mock_chat_server(body: &'static str) -> (String, JoinHandle<()>) {
+    fn mock_chat_server(body: &'static str) -> (String, JoinHandle<String>) {
+        mock_chat_server_status(200, body)
+    }
+
+    fn mock_chat_server_status(status: u16, body: &'static str) -> (String, JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let addr = listener.local_addr().expect("mock addr");
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
-            read_http_request(&mut stream);
+            let request = read_http_request(&mut stream);
+            let reason = if status == 200 { "OK" } else { "Error" };
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: \
                  {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             stream
                 .write_all(response.as_bytes())
                 .expect("write response");
+            request
         });
         (format!("http://{addr}/v1"), handle)
     }
 
-    fn read_http_request(stream: &mut std::net::TcpStream) {
+    fn frame_chunk(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+        stream.write_all(format!("{:x}\r\n", bytes.len()).as_bytes())?;
+        stream.write_all(bytes)?;
+        stream.write_all(b"\r\n")
+    }
+
+    fn write_sse_body(stream: &mut TcpStream, body: &str) -> std::io::Result<()> {
+        for piece in body.as_bytes().chunks(7) {
+            frame_chunk(stream, piece)?;
+        }
+        stream.write_all(b"0\r\n\r\n")
+    }
+
+    fn mock_sse_server(body: &'static str) -> (String, JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("mock addr");
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let request = read_http_request(&mut stream);
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: \
+                        chunked\r\nConnection: close\r\n\r\n";
+            stream.write_all(head.as_bytes()).expect("write head");
+            write_sse_body(&mut stream, body).expect("write sse");
+            stream.flush().expect("flush sse");
+            request
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    /// SSE server that sends one delta, waits for `release` before sending the rest, and then
+    /// closes. Lets cancellation tests prove the client stops reading without waiting for EOF.
+    fn mock_slow_sse_server(
+        first_body: &'static str,
+        release: mpsc::Receiver<()>,
+    ) -> (String, JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("mock addr");
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let request = read_http_request(&mut stream);
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: \
+                        chunked\r\nConnection: close\r\n\r\n";
+            stream.write_all(head.as_bytes()).expect("write head");
+            frame_chunk(&mut stream, first_body.as_bytes()).expect("write first chunk");
+            stream.flush().expect("flush first chunk");
+            let _ = release.recv_timeout(Duration::from_secs(5));
+            let _ = frame_chunk(
+                &mut stream,
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"\xe4\xba\x8c\"}}]}\n\n",
+            );
+            let _ = stream.write_all(b"0\r\n\r\n");
+            let _ = stream.flush();
+            request
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    /// SSE server that sends response headers and then stays silent until `release`. Exercises
+    /// cancellation before the first delta while the client is blocked in `read_line`.
+    fn mock_no_delta_sse_server(
+        ready_tx: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    ) -> (String, JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("mock addr");
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let request = read_http_request(&mut stream);
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: \
+                        chunked\r\nConnection: close\r\n\r\n";
+            stream.write_all(head.as_bytes()).expect("write head");
+            stream.flush().expect("flush head");
+            let _ = ready_tx.send(());
+            let _ = release.recv_timeout(Duration::from_secs(5));
+            let _ = frame_chunk(&mut stream, b"data: [DONE]\n\n");
+            let _ = stream.write_all(b"0\r\n\r\n");
+            let _ = stream.flush();
+            request
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    fn read_http_request(stream: &mut TcpStream) -> String {
         let mut bytes = Vec::new();
         let mut buf = [0_u8; 4096];
         loop {
@@ -470,6 +909,105 @@ mod tests {
                 }
             }
         }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[derive(Debug, Clone)]
+    struct StreamEvent {
+        request_id: u64,
+        kind: i32,
+        status: i32,
+        text: String,
+    }
+
+    struct CollectorState {
+        events: Mutex<Vec<StreamEvent>>,
+        done_tx: mpsc::Sender<()>,
+        cancel_on_first_delta: bool,
+    }
+
+    unsafe extern "C" fn collect_callback(
+        user_data: *mut c_void,
+        request_id: u64,
+        kind: i32,
+        status: i32,
+        text: *const c_char,
+    ) {
+        if user_data.is_null() {
+            return;
+        }
+        // SAFETY: The test keeps `CollectorState` alive until the final callback arrives.
+        let state = unsafe { &*user_data.cast::<CollectorState>() };
+        let message = if text.is_null() {
+            String::new()
+        } else {
+            // SAFETY: Callback text is valid only for the duration of this invocation.
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        state.events.lock().expect("events lock").push(StreamEvent {
+            request_id,
+            kind,
+            status,
+            text: message,
+        });
+        if kind == STREAM_KIND_DELTA && state.cancel_on_first_delta {
+            chime_llm_cancel(request_id);
+        }
+        if kind == STREAM_KIND_FINAL {
+            let _ = state.done_tx.send(());
+        }
+    }
+
+    struct StreamCollector {
+        state: Box<CollectorState>,
+        done_rx: mpsc::Receiver<()>,
+    }
+
+    impl StreamCollector {
+        fn new(cancel_on_first_delta: bool) -> Self {
+            let (done_tx, done_rx) = mpsc::channel();
+            Self {
+                state: Box::new(CollectorState {
+                    events: Mutex::new(Vec::new()),
+                    done_tx,
+                    cancel_on_first_delta,
+                }),
+                done_rx,
+            }
+        }
+
+        fn user_data(&self) -> *mut c_void {
+            std::ptr::from_ref(self.state.as_ref()).cast_mut().cast()
+        }
+
+        fn wait_for(&self, timeout: Duration) -> Vec<StreamEvent> {
+            self.done_rx
+                .recv_timeout(timeout)
+                .expect("final callback should arrive");
+            thread::sleep(Duration::from_millis(20));
+            self.state.events.lock().expect("events lock").clone()
+        }
+
+        fn wait(&self) -> Vec<StreamEvent> {
+            self.wait_for(Duration::from_secs(5))
+        }
+    }
+
+    fn final_events(events: &[StreamEvent]) -> Vec<&StreamEvent> {
+        events
+            .iter()
+            .filter(|e| e.kind == STREAM_KIND_FINAL)
+            .collect()
+    }
+
+    fn delta_texts(events: &[StreamEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter(|e| e.kind == STREAM_KIND_DELTA)
+            .map(|e| e.text.as_str())
+            .collect()
     }
 
     fn call_json(ptr: *mut c_char) -> serde_json::Value {
@@ -592,6 +1130,11 @@ mod tests {
         assert!((temperature - 0.3).abs() < 1e-6);
         assert_eq!(config["max_tokens"], 512);
         assert_eq!(config["timeout_ms"], 15_000);
+        assert_eq!(config["streaming"], true);
+        assert_eq!(config["action_hotkey"], "option_return");
+        assert_eq!(config["auto_pinyin"], true);
+        assert_eq!(config["auto_pinyin_delay_ms"], 300);
+        assert_eq!(config["auto_pinyin_min_chars"], 6);
     }
 
     #[test]
@@ -610,6 +1153,11 @@ mod tests {
         assert_eq!(value["config"]["model"], "custom-model");
         assert_eq!(value["config"]["max_tokens"], 1024);
         assert_eq!(value["config"]["timeout_ms"], 20000);
+        assert_eq!(value["config"]["streaming"], true);
+        assert_eq!(value["config"]["action_hotkey"], "option_return");
+        assert_eq!(value["config"]["auto_pinyin"], true);
+        assert_eq!(value["config"]["auto_pinyin_delay_ms"], 300);
+        assert_eq!(value["config"]["auto_pinyin_min_chars"], 6);
 
         let (_dir, c_path) =
             temp_config("enabled = true\napi_key = \"sk-secret-key\"\nbase_url = [\n");
@@ -639,7 +1187,7 @@ mod tests {
         let path = dir.path().join("nested/deep/llm.toml");
         let c_path = CString::new(path.to_string_lossy().into_owned()).expect("c path");
         let config_json = CString::new(
-            r#"{"enabled":true,"base_url":"http://127.0.0.1:8117/v1","api_key":"sk-saved-key","model":"saved-model","temperature":0.3,"max_tokens":512,"timeout_ms":15000}"#,
+            r#"{"enabled":true,"base_url":"http://127.0.0.1:8117/v1","api_key":"sk-saved-key","model":"saved-model","temperature":0.3,"max_tokens":512,"timeout_ms":15000,"streaming":false,"action_hotkey":"control_return","auto_pinyin":false,"auto_pinyin_delay_ms":750,"auto_pinyin_min_chars":9}"#,
         )
         .expect("json");
         let value =
@@ -657,6 +1205,11 @@ mod tests {
         assert_eq!(loaded["ok"], true);
         assert_eq!(loaded["config"]["api_key"], "sk-saved-key");
         assert_eq!(loaded["config"]["model"], "saved-model");
+        assert_eq!(loaded["config"]["streaming"], false);
+        assert_eq!(loaded["config"]["action_hotkey"], "control_return");
+        assert_eq!(loaded["config"]["auto_pinyin"], false);
+        assert_eq!(loaded["config"]["auto_pinyin_delay_ms"], 750);
+        assert_eq!(loaded["config"]["auto_pinyin_min_chars"], 9);
         let original_toml = std::fs::read_to_string(&path).expect("read");
 
         let invalid_json = CString::new(
@@ -669,6 +1222,19 @@ mod tests {
         assert_eq!(value["ok"], false);
         let error = value["error"].as_str().expect("error");
         assert!(error.contains("base_url"));
+        assert!(!error.contains("sk-new-key"));
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), original_toml);
+
+        let invalid_delay = CString::new(
+            r#"{"enabled":true,"base_url":"http://127.0.0.1:8117/v1","api_key":"sk-new-key","model":"m","temperature":0.3,"max_tokens":512,"timeout_ms":15000,"auto_pinyin_delay_ms":99}"#,
+        )
+        .expect("json");
+        let value = call_json(unsafe {
+            chime_llm_save_config_json(invalid_delay.as_ptr(), c_path.as_ptr())
+        });
+        assert_eq!(value["ok"], false);
+        let error = value["error"].as_str().expect("error");
+        assert!(error.contains("auto_pinyin_delay_ms"));
         assert!(!error.contains("sk-new-key"));
         assert_eq!(std::fs::read_to_string(&path).expect("read"), original_toml);
 
@@ -814,5 +1380,296 @@ mod tests {
         });
         assert_eq!(value["ok"], false);
         assert!(value["error"].as_str().is_some_and(|e| e.contains("总结")));
+    }
+
+    #[test]
+    fn apply_stream_delivers_deltas_and_one_final() {
+        const BODY: &str = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"\
+                            }}]}\n\ndata: \
+                            {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n\ndata: \
+                            {\"choices\":[{\"delta\":{\"content\":\"好\"}}]}\n\ndata: [DONE]\n\n";
+        let (base_url, server) = mock_sse_server(BODY);
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-test\"\n"
+        ));
+        let task = CString::new("polish").expect("task");
+        let text = CString::new("原文").expect("text");
+        let collector = StreamCollector::new(false);
+        let request_id = unsafe {
+            chime_llm_apply_stream(
+                task.as_ptr(),
+                text.as_ptr(),
+                std::ptr::null(),
+                c_path.as_ptr(),
+                Some(collect_callback),
+                collector.user_data(),
+            )
+        };
+        assert_ne!(request_id, 0);
+        let events = collector.wait();
+        let request = server.join().expect("join");
+        assert!(request.contains("\"stream\":true"));
+        assert!(request.contains("润色"));
+        assert_eq!(delta_texts(&events), vec!["你", "好"]);
+        let finals = final_events(&events);
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].request_id, request_id);
+        assert_eq!(finals[0].status, STREAM_STATUS_OK);
+        assert_eq!(finals[0].text, "你好");
+        assert!(events.iter().all(|e| e.request_id == request_id));
+    }
+
+    #[test]
+    fn apply_stream_error_final_redacts_key_and_ids_are_monotonic() {
+        let (base_url, server) = mock_chat_server_status(
+            500,
+            r#"{"error":{"message":"upstream bad key sk-secret-key"}}"#,
+        );
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-secret-key\"\n"
+        ));
+        let task = CString::new("summarize").expect("task");
+        let text = CString::new("一段原文").expect("text");
+        let collector = StreamCollector::new(false);
+        let request_id = unsafe {
+            chime_llm_apply_stream(
+                task.as_ptr(),
+                text.as_ptr(),
+                std::ptr::null(),
+                c_path.as_ptr(),
+                Some(collect_callback),
+                collector.user_data(),
+            )
+        };
+        assert_ne!(request_id, 0);
+        let events = collector.wait();
+        let request = server.join().expect("join");
+        assert!(request.contains("\"stream\":true"));
+        let finals = final_events(&events);
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].request_id, request_id);
+        assert_eq!(finals[0].status, STREAM_STATUS_ERROR);
+        assert!(finals[0].text.contains("AI 服务返回错误"));
+        assert!(finals[0].text.contains("upstream bad key"));
+        assert!(!finals[0].text.contains("sk-secret-key"));
+        assert!(delta_texts(&events).is_empty());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing.toml");
+        let missing_path = CString::new(missing.to_string_lossy().into_owned()).expect("c path");
+        let bad_task = CString::new("unknown").expect("task");
+        let collector = StreamCollector::new(false);
+        let second_id = unsafe {
+            chime_llm_apply_stream(
+                bad_task.as_ptr(),
+                text.as_ptr(),
+                std::ptr::null(),
+                missing_path.as_ptr(),
+                Some(collect_callback),
+                collector.user_data(),
+            )
+        };
+        assert!(second_id > request_id);
+        let events = collector.wait();
+        let finals = final_events(&events);
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].request_id, second_id);
+        assert_eq!(finals[0].status, STREAM_STATUS_ERROR);
+        assert!(finals[0].text.contains("不支持的任务"));
+
+        let null_callback_id = unsafe {
+            chime_llm_apply_stream(
+                bad_task.as_ptr(),
+                text.as_ptr(),
+                std::ptr::null(),
+                missing_path.as_ptr(),
+                None,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(null_callback_id, 0);
+        let null_pinyin_id = unsafe {
+            chime_llm_convert_pinyin_stream(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                None,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(null_pinyin_id, 0);
+    }
+
+    #[test]
+    fn apply_stream_cancel_stops_early_and_finalizes_cancelled() {
+        const FIRST: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"一\"}}]}\n\n";
+        let (release_tx, release_rx) = mpsc::channel();
+        let (base_url, server) = mock_slow_sse_server(FIRST, release_rx);
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-test\"\n"
+        ));
+        let task = CString::new("polish").expect("task");
+        let text = CString::new("原文").expect("text");
+        let collector = StreamCollector::new(true);
+        let started = Instant::now();
+        let request_id = unsafe {
+            chime_llm_apply_stream(
+                task.as_ptr(),
+                text.as_ptr(),
+                std::ptr::null(),
+                c_path.as_ptr(),
+                Some(collect_callback),
+                collector.user_data(),
+            )
+        };
+        assert_ne!(request_id, 0);
+        let events = collector.wait_for(Duration::from_millis(1_500));
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        let _request = server.join().expect("join");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "cancel waited {elapsed:?}"
+        );
+        assert_eq!(delta_texts(&events), vec!["一"]);
+        let finals = final_events(&events);
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].request_id, request_id);
+        assert_eq!(finals[0].status, STREAM_STATUS_CANCELLED);
+        assert_eq!(finals[0].text, "一");
+    }
+
+    #[test]
+    fn convert_pinyin_context_and_stream_support_prompt_and_deltas() {
+        let (base_url, server) =
+            mock_chat_server(r#"{"choices":[{"message":{"content":"明天见"}}]}"#);
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-test\"\n"
+        ));
+        let pinyin = CString::new("ming tian jian").expect("pinyin");
+        let context = CString::new("今天天气不错").expect("context");
+        let ptr = unsafe {
+            chime_llm_convert_pinyin_context(pinyin.as_ptr(), context.as_ptr(), c_path.as_ptr())
+        };
+        let request = server.join().expect("join");
+        let value = call_json(ptr);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["text"], "明天见");
+        assert!(request.contains("Convert toneless Hanyu Pinyin"));
+        assert!(request.contains("今天天气不错"));
+        assert!(request.contains("ming tian jian"));
+        assert!(request.contains("Convert only the pinyin input"));
+        assert!(request.contains("Output only the converted result"));
+
+        const BODY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"明\"}}]}\n\ndata: \
+                            {\"choices\":[{\"delta\":{\"content\":\"天\"}}]}\n\ndata: [DONE]\n\n";
+        let (base_url, server) = mock_sse_server(BODY);
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-test\"\n"
+        ));
+        let context = CString::new("我们今天").expect("context");
+        let collector = StreamCollector::new(false);
+        let request_id = unsafe {
+            chime_llm_convert_pinyin_stream(
+                pinyin.as_ptr(),
+                context.as_ptr(),
+                c_path.as_ptr(),
+                Some(collect_callback),
+                collector.user_data(),
+            )
+        };
+        assert_ne!(request_id, 0);
+        let events = collector.wait();
+        let request = server.join().expect("join");
+        assert!(request.contains("\"stream\":true"));
+        assert!(request.contains("Convert toneless Hanyu Pinyin"));
+        assert!(request.contains("我们今天"));
+        assert!(request.contains("ming tian jian"));
+        assert!(request.contains("Convert only the pinyin input"));
+        assert_eq!(delta_texts(&events), vec!["明", "天"]);
+        let finals = final_events(&events);
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].request_id, request_id);
+        assert_eq!(finals[0].status, STREAM_STATUS_OK);
+        assert_eq!(finals[0].text, "明天");
+        assert!(events.iter().all(|e| e.request_id == request_id));
+    }
+
+    #[test]
+    fn apply_stream_external_cancel_before_first_delta_is_fast() {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (base_url, server) = mock_no_delta_sse_server(ready_tx, release_rx);
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-test\"\ntimeout_ms = \
+             15000\n"
+        ));
+        let task = CString::new("polish").expect("task");
+        let text = CString::new("原文").expect("text");
+        let collector = StreamCollector::new(false);
+        let request_id = unsafe {
+            chime_llm_apply_stream(
+                task.as_ptr(),
+                text.as_ptr(),
+                std::ptr::null(),
+                c_path.as_ptr(),
+                Some(collect_callback),
+                collector.user_data(),
+            )
+        };
+        assert_ne!(request_id, 0);
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server should send response headers");
+        thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        chime_llm_cancel(request_id);
+        let events = collector.wait_for(Duration::from_millis(1_000));
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        let _request = server.join().expect("join");
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "cancel final waited {elapsed:?}"
+        );
+        assert!(delta_texts(&events).is_empty());
+        let finals = final_events(&events);
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].request_id, request_id);
+        assert_eq!(finals[0].status, STREAM_STATUS_CANCELLED);
+        assert_eq!(finals[0].text, "");
+    }
+
+    #[test]
+    fn apply_stream_falls_back_to_plain_json_response() {
+        let (base_url, server) =
+            mock_chat_server(r#"{"choices":[{"message":{"content":"\"纯JSON结果\""}}]}"#);
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-test\"\nstreaming = true\n"
+        ));
+        let task = CString::new("polish").expect("task");
+        let text = CString::new("原文").expect("text");
+        let collector = StreamCollector::new(false);
+        let request_id = unsafe {
+            chime_llm_apply_stream(
+                task.as_ptr(),
+                text.as_ptr(),
+                std::ptr::null(),
+                c_path.as_ptr(),
+                Some(collect_callback),
+                collector.user_data(),
+            )
+        };
+        assert_ne!(request_id, 0);
+        let events = collector.wait();
+        let request = server.join().expect("join");
+        assert!(request.contains("\"stream\":true"));
+        assert!(delta_texts(&events).is_empty());
+        let finals = final_events(&events);
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].request_id, request_id);
+        assert_eq!(finals[0].status, STREAM_STATUS_OK);
+        assert_eq!(finals[0].text, "纯JSON结果");
+        assert!(events.iter().all(|e| e.request_id == request_id));
     }
 }

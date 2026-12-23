@@ -127,10 +127,21 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - SSE 流式仅在核心 crate + CLI；FFI/Swift 仍走非流式，Esc 只取消 UI 并忽略迟到结果，无法中断已发出的 HTTP；timeout 覆盖整个请求（长流不会按分片重置）。
 - API key 明文存 `llm.toml`（0600），尚未接 Keychain；未做 diff 预览、缓存、防抖、多轮追问、上下文策略与识别（语音/OCR）能力。
 - 当前分支提交尚未 `ovnfs land` 回主 clone；交付后可按需执行 `ovnfs land llm-ai-core`。
+- M1a 流式取消时底层 reader 线程可能阻塞到下一 delta 或 `timeout_ms` 才回收（final 已在 ~25ms 返回，不影响 UI）；未知文档长度宿主仅左侧窗口并标记 truncated；M1b 前 `auto_pinyin*` 字段仅持久化、尚无消费者。
+
+## M1a 实施结果（2026-12-24，observed；真机 UI 待补测）
+
+- 一键动作胶囊 + 当前句提取 + 可配置热键（`AITextContext.swift`、`AIActionPalettePanel.swift`、`ChimeInputController.swift`）已实现；当前句自适应读取上限 4000 UTF-16，处理句末标点/闭引号边界、截断标记、未知文档长度保守降级。
+- 流式 C ABI（`ChimeLlmStreamCallback`/`apply_stream`/`convert_pinyin_stream`/`convert_pinyin_context`/`cancel`）与 Swift 流式预览、50ms delta 合并、真取消、重试、错误清空 partial、普通字母 pass-through/dismiss 已实现；Rust reader 线程取消可在首 token 前约 25ms 返回 cancelled final，支持非 SSE 普通 JSON 回退。
+- 配置新增 `streaming`、`action_hotkey`、`auto_pinyin`、`auto_pinyin_delay_ms`、`auto_pinyin_min_chars`；设置页完整字段、保存并测试连接、失败草稿保留、`ensureLoaded` 失败重试、菜单发现入口均已实现。
+- 双盲 review 两路（正确性/契约；产品/UX）发现已修复：语音 arming 吞 Option+Return、预览面板误吞 R/C/Tab/Command、partial 错误残留、560 窗口截断、句末标点与闭引号边界、禁用/未加载误拦截、节流/测试连接/菜单发现性等。
+- 验证：`cargo test -p chime-llm` 17 passed；`cargo test -p chime-ffi --lib llm` 14 passed；`cargo check -p chime-cli`、相关 clippy、`cargo +nightly fmt --check` 通过；`swift build` 成功；`swift test` 84 tests / 0 failures。
+- 未完成：M1a 新包的真机 UI 手测（测试期间 macOS 屏幕锁定，无法激活 TextEdit/胶囊；M0 真机菜单/设置/撤销已测）；M1b 活动拼音自动候选尚未接入。
 
 ## 后续待办
 
-- 安装 `dist/Chime.app` 做真实 IMK 宿主端到端手测与截图/日志留档。
+- 解锁后安装最新 `dist/Chime.app`，手测 M1a：选 Chime 输入源 → TextEdit 输入/撤销 → Option+Return 胶囊 → 2/3/4/5 任务流式预览 → Esc 取消 → 重试/复制 → 点击外部/超时关闭 → 设置页完整字段保存/测试连接。
+- 实现 M1b：活动拼音停顿自动生成 AI 整句候选（Tab 采用、继续输入取消、Rime 快路径不变）。
 - 将 LLM 整句拼音转换接入 Chime 候选/提交路径（独立 AI 模式，保留 Rime 快路径）。
 - 将流式 SSE 接到 FFI/Swift 预览与真正取消；引入 diff 预览、Keychain、缓存与防抖。
 - 引入更多识别/上下文能力，持续对标 UnimeType 产品特性。

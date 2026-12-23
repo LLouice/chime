@@ -40,7 +40,15 @@ Chime 已经拥有成熟、低延迟的中文拼音输入底座（Rime/神经拼
 
 产品目标：用户不找菜单也能自然用上 AI；AI 结果可流式、可取消、可重试；设置完整持久化。
 
-- **自动整句 AI 候选**：拼音输入停顿（默认 300ms，≥2 音节）后后台调用 `convert-pinyin`，把结果作为候选栏中的「AI 整句」候选/灰字提示；按 `Tab` 采用并提交，继续输入自动取消旧请求；Rime 原有候选与 Space 不变；可在设置关闭/调延迟。
+#### M1a 已完成（2026-12-24，代码与 headless 测试；真机 UI 待解锁后补测）
+
+- **一键动作胶囊**：默认 `Option+Return`（支持 `control_return` / `option_space` / `none`，设置页可改）；`ChimeInputController` 仅在 LLM 已加载且 `enabled=true`、非安全输入、无活动拼写 preedit 时拦截；选中文本优先，否则从光标读取当前句（自适应上限 4000 UTF-16，含句末标点/闭引号边界处理）；非激活胶囊支持 `1/C 转换、2/P 润色、3/T 翻译、4/S 摘要、5/R 改写`、点击/键盘、Esc、点击外部/失焦/10s 自动关闭；中文非 ASCII 目标时 `1/C` 标注不适用。
+- **真流式 + 真取消 + 重试**：新增 FFI `ChimeLlmStreamCallback`、`chime_llm_apply_stream`、`chime_llm_convert_pinyin_stream`、`chime_llm_convert_pinyin_context`、`chime_llm_cancel`；每请求 final 恰好一次，支持首 token 前取消快速 final、普通 JSON 非 SSE 回退、reader 线程可取消读取；Swift 50ms 合并 delta、显示流式进度、Esc 传 cancel、R/按钮重试（AI 模式普通字母透传，避免吞拼音/Cmd 快捷键），错误态清空 partial；`ensureLoaded` 失败可重试。
+- **设置持久化**：`llm.toml`/DTO 新增 `streaming`、`action_hotkey`、`auto_pinyin`、`auto_pinyin_delay_ms`、`auto_pinyin_min_chars`；设置页新增 temperature/max_tokens/streaming/热键/auto_pinyin 参数，按钮改为「保存并测试连接」（保存当前草稿后测试，防旧测试结果残留）；Rust/Swift 校验一致，保存 0600、失败保留原文件/草稿、key 不打印；输入法菜单增加「AI 动作胶囊（当前热键）…」入口。
+- **双盲 review 修复**：修复 voice arming 与 Option+Return 冲突、预览面板误吞普通字母/快捷键、partial error 误提交、560 窗口截断当前句、闭引号/括号句界、`enabled=false` 误拦截、`ensureLoaded` 失败不重试、流式渲染节流、测试连接旧配置等。
+- **测试**：Rust `chime-llm` 17、FFI llm 14、Swift 84（0 failures）、clippy/fmt/check 通过；M0 真机 UI 已过；M1a 真机 UI 因测试期间屏幕锁定未完成，解锁后补测 Option+Return 胶囊/流式/取消/重试。
+
+- **自动整句 AI 候选（M1b 待实现）**：拼音输入停顿（默认 300ms，≥2 音节）后后台调用 `convert-pinyin`，把结果作为候选栏中的「AI 整句」候选/灰字提示；按 `Tab` 采用并提交，继续输入自动取消旧请求；Rime 原有候选与 Space 不变；可在设置关闭/调延迟（配置字段与设置 UI 已在 M1a 就绪）。
 - **一键 AI 动作胶囊**：默认 `Option+Return`（可配置）呼出非侵入胶囊：`1 转换`、`2 润色`、`3 翻译`、`4 摘要`、`5 解释`；有选区处理选区，无选区自动提取光标所在当前句；`3/5` 额外支持空输入剪贴板；动作直接数字/字母键触发；Esc 关闭。
 - **流式 UI + 真取消 + 重试**：Rust SSE 通过 C ABI 回调到 Swift；预览面板逐 token 更新，取消会终止读取；超时/错误显示简短提示；支持重试（换一个/重试），结果保持单步撤销。
 - **完整设置持久化**：`llm.toml` 扩展字段：`streaming`、`auto_pinyin`、`auto_pinyin_delay_ms`、`auto_pinyin_min_chars`、`action_hotkey`、`temperature`、`max_tokens`；设置页支持编辑/校验/保存/重新载入与「测试连接」，不打印 key；保留 0600。
