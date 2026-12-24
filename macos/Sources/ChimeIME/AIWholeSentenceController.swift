@@ -8,6 +8,7 @@ import InputMethodKit
 enum AIWholeSentencePolicy {
     static let maxContextCharacters = 240
     static let tabKeyCode: UInt16 = 48
+    static let trailingInitialExtraDelayMs: UInt32 = 150
 
     /// Counts ASCII letters in the active preedit, ignoring `'`, spaces, and any already-selected
     /// Chinese partial prefix.
@@ -48,6 +49,99 @@ enum AIWholeSentencePolicy {
         }
         guard syllableCount(preedit) >= 2 else { return false }
         return true
+    }
+
+    /// Structured-evidence trigger using `AiPinyinInput` facts:
+    /// - normal: letters >= min_chars and tokens >= 2
+    /// - shorthand/initial/mixed: letters >= 3 and (tokens >= 2 or shorthand_tokens >= 2)
+    /// - Shuangpin trailing initial: shorthand threshold + 150ms debounce
+    /// - trailing_incomplete / likely_english / no CJK evidence / single-letter suppressed
+    static func shouldSchedule(
+        input: AIPinyinInputDTO,
+        config: LLMConfigDTO,
+        isLoaded: Bool,
+        isInlineEnglish: Bool,
+        secureInput: Bool,
+        hasMarkedPreedit: Bool
+    ) -> Bool {
+        guard isLoaded, config.enabled, config.auto_pinyin else { return false }
+        guard LLMConfigValidator.validationError(for: config) == nil else { return false }
+        guard !secureInput, !isInlineEnglish, hasMarkedPreedit else { return false }
+        guard !input.likely_english else { return false }
+        guard hasCJKEvidence(input) else { return false }
+
+        let terminal = input.terminal.lowercased()
+        guard terminal != "trailing_incomplete" else { return false }
+        if terminal != "trailing_initial", !input.complete { return false }
+
+        let canonicalLetters = normalizedLetterCount(input.pinyin)
+        let canonicalTokens = syllableCount(input.pinyin)
+        let letters = max(Int(input.pinyin_letters), canonicalLetters)
+        let tokens = max(Int(input.token_count), canonicalTokens)
+        guard letters >= 2 else { return false }
+        let shorthandThresholdOK =
+            letters >= 3 && (tokens >= 2 || input.shorthand_tokens >= 2)
+
+        if terminal == "trailing_initial" {
+            return shorthandThresholdOK
+        }
+        guard input.complete else { return false }
+        let minChars = Int(config.auto_pinyin_min_chars)
+        let normalOK = letters >= minChars && tokens >= 2
+        if normalOK { return true }
+        // Full mixed pinyin + English/code (e.g. `nihaochrome`): core tokenization may yield
+        // token_count=0/single token, but the CJK evidence + mixed flag is enough once the
+        // minimum letter threshold is met. Pure code/English stays suppressed by the earlier
+        // likely_english / hasCJKEvidence gates.
+        if input.mixed, hasCJKEvidence(input), !input.likely_english, letters >= minChars {
+            return true
+        }
+        return input.shorthand && shorthandThresholdOK
+    }
+
+    static func hasCJKEvidence(_ input: AIPinyinInputDTO) -> Bool {
+        if input.has_cjk_candidate { return true }
+        return input.hints.contains { hint in
+            hint.text.unicodeScalars.contains { scalar in
+                switch scalar.value {
+                case 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF:
+                    return true
+                default:
+                    return false
+                }
+            }
+        }
+    }
+
+    static func debounceDelayMs(input: AIPinyinInputDTO?, config: LLMConfigDTO) -> UInt32 {
+        let base = config.auto_pinyin_delay_ms
+        guard let input else { return base }
+        if input.shorthand || input.terminal.lowercased() == "trailing_initial" {
+            return base + trailingInitialExtraDelayMs
+        }
+        return base
+    }
+
+    /// Compatibility completeness for core-response reconciliation: Shuangpin trailing initial
+    /// is allowed to trigger even though the old `pinyin_complete` flag is false.
+    static func coreCompleteness(aiInput: AIPinyinInputDTO?, pinyinComplete: Bool) -> Bool {
+        guard let aiInput else { return pinyinComplete }
+        return aiInput.complete || aiInput.terminal.lowercased() == "trailing_initial"
+    }
+
+    /// Action hotkey owns the key while an AI suggestion exists during composition, even though
+    /// `AIActionHotkeyPolicy` normally blocks the palette while marked preedit exists.
+    static func shouldConsumeActionHotkeyForCycle(
+        configLoaded: Bool,
+        llmEnabled: Bool,
+        secureInput: Bool,
+        isCommandShortcut: Bool,
+        matchesHotkey: Bool,
+        hasMarkedPreedit: Bool,
+        hasSuggestions: Bool
+    ) -> Bool {
+        configLoaded && llmEnabled && !secureInput && !isCommandShortcut && matchesHotkey
+            && hasMarkedPreedit && hasSuggestions
     }
 
     /// Decides whether a core response with `preedit` should preserve an existing AI session
@@ -244,6 +338,15 @@ struct AIWholeSentenceTracker: Equatable, Sendable {
     private(set) var phase: Phase = .idle
     private(set) var requestID: UInt64 = 0
     private(set) var suggestion: String?
+    private(set) var suggestions: [String] = []
+    private(set) var selectedIndex: Int = 0
+
+    var currentSuggestion: String? {
+        guard phase == .suggested, suggestions.indices.contains(selectedIndex) else {
+            return suggestion
+        }
+        return suggestions[selectedIndex]
+    }
 
     /// Starts a fresh debounce generation and returns any in-flight request id that must be
     /// cancelled before the new timer begins.
@@ -254,6 +357,8 @@ struct AIWholeSentenceTracker: Equatable, Sendable {
         phase = .debouncing
         requestID = 0
         suggestion = nil
+        suggestions = []
+        selectedIndex = 0
         return (generation, oldRequestID == 0 ? nil : oldRequestID)
     }
 
@@ -290,29 +395,63 @@ struct AIWholeSentenceTracker: Equatable, Sendable {
         requestID = 0
         guard status == AIWholeSentenceStreamEvent.statusOK else {
             suggestion = nil
+            suggestions = []
+            selectedIndex = 0
             phase = .failed
             return .failed
         }
-        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else {
+        let parsed = AIWholeSentenceCandidateParser.parse(text)
+        guard let first = parsed.first else {
             suggestion = nil
+            suggestions = []
+            selectedIndex = 0
             phase = .failed
             return .failed
         }
-        suggestion = cleaned
+        suggestions = parsed
+        selectedIndex = 0
+        suggestion = first
         phase = .suggested
-        return .suggested(cleaned)
+        return .suggested(first)
+    }
+
+    /// Cycles the selected candidate with wrap-around. Returns the new current suggestion.
+    @discardableResult
+    mutating func cycleSuggestion(delta: Int) -> String? {
+        guard phase == .suggested, !suggestions.isEmpty else { return nil }
+        guard suggestions.count > 1, delta != 0 else {
+            suggestion =
+                suggestions.indices.contains(selectedIndex)
+                ? suggestions[selectedIndex] : suggestions[0]
+            return suggestion
+        }
+        let count = suggestions.count
+        let next = ((selectedIndex + delta) % count + count) % count
+        selectedIndex = next
+        suggestion = suggestions[next]
+        return suggestion
+    }
+
+    /// Selects a specific candidate index (e.g. a panel click). Returns the selected text.
+    @discardableResult
+    mutating func selectSuggestion(index: Int) -> String? {
+        guard phase == .suggested, suggestions.indices.contains(index) else { return nil }
+        selectedIndex = index
+        suggestion = suggestions[index]
+        return suggestion
     }
 
     /// Atomically consumes a suggestion for Tab/click acceptance, returning any still-active
     /// request id to cancel and advancing the generation to invalidate late events.
     mutating func consumeForAccept() -> (text: String, cancelledRequestID: UInt64?)? {
-        guard phase == .suggested, let text = suggestion else { return nil }
+        guard phase == .suggested, let text = currentSuggestion else { return nil }
         let oldRequestID = requestID
         generation &+= 1
         phase = .idle
         requestID = 0
         suggestion = nil
+        suggestions = []
+        selectedIndex = 0
         return (text, oldRequestID == 0 ? nil : oldRequestID)
     }
 
@@ -324,6 +463,8 @@ struct AIWholeSentenceTracker: Equatable, Sendable {
         phase = .idle
         requestID = 0
         suggestion = nil
+        suggestions = []
+        selectedIndex = 0
         return oldRequestID == 0 ? nil : oldRequestID
     }
 }
@@ -424,6 +565,8 @@ public final class AIWholeSentenceController {
         let rawPreedit: String
         /// False while Shuangpin has an odd trailing incomplete key (no request).
         let pinyinComplete: Bool
+        /// Structured core evidence for the new candidates prompt/FFI; nil for older engines.
+        let aiInput: AIPinyinInputDTO?
         let controllerKey: ObjectIdentifier
         let client: IMKTextInput
     }
@@ -431,6 +574,7 @@ public final class AIWholeSentenceController {
     private var tracker = AIWholeSentenceTracker()
     private var activeSession: ActiveSession?
     private var debounceTask: Task<Void, Never>?
+    private var configRetryTask: Task<Void, Never>?
     /// Mirrored only so `deinit` can cancel a still-running FFI request without touching
     /// main-actor-only state.
     private nonisolated(unsafe) var requestIDForDeinit: UInt64 = 0
@@ -449,13 +593,34 @@ public final class AIWholeSentenceController {
     public func schedule(
         preedit: String,
         rawPreedit: String = "",
+        aiInput: AIPinyinInputDTO? = nil,
         controllerKey: ObjectIdentifier,
         client: IMKTextInput,
         pinyinComplete: Bool = true
     ) {
+        // Settings load asynchronously on activation; if the first keystroke arrives before it
+        // finishes, retry briefly instead of dropping this composition's AI suggestion forever.
+        if !LLMSettingsStore.shared.isLoaded {
+            LLMSettingsStore.shared.ensureLoaded()
+            let stillLoaded = LLMSettingsStore.shared.isLoaded
+            if !stillLoaded {
+                scheduleConfigRetry(
+                    preedit: preedit,
+                    rawPreedit: rawPreedit,
+                    aiInput: aiInput,
+                    controllerKey: controllerKey,
+                    client: client,
+                    pinyinComplete: pinyinComplete
+                )
+                return
+            }
+        }
+        configRetryTask?.cancel()
+        configRetryTask = nil
         guard
             isEligible(
                 preedit: preedit,
+                aiInput: aiInput,
                 controllerKey: controllerKey,
                 pinyinComplete: pinyinComplete
             )
@@ -463,8 +628,15 @@ public final class AIWholeSentenceController {
             clear()
             return
         }
-        let delayMs = LLMSettingsStore.shared.config.auto_pinyin_delay_ms
-        let effectiveRaw = rawPreedit.isEmpty ? preedit : rawPreedit
+        let delayMs = AIWholeSentencePolicy.debounceDelayMs(
+            input: aiInput,
+            config: LLMSettingsStore.shared.config
+        )
+        let effectiveRaw = effectiveRawPreedit(
+            rawPreedit,
+            aiInput: aiInput,
+            preedit: preedit
+        )
 
         debounceTask?.cancel()
         debounceTask = nil
@@ -478,11 +650,14 @@ public final class AIWholeSentenceController {
             preedit: preedit,
             rawPreedit: effectiveRaw,
             pinyinComplete: pinyinComplete,
+            aiInput: aiInput,
             controllerKey: controllerKey,
             client: client
         )
-        CandidatePanel.shared.setAISuggestion(nil)
+        CandidatePanel.shared.setAISuggestions([])
         CandidatePanel.shared.onAcceptAISuggestion = nil
+        CandidatePanel.shared.onSelectAISuggestion = nil
+        CandidatePanel.shared.onCycleAISuggestion = nil
 
         debounceTask = Task { [weak self] in
             if delayMs > 0 {
@@ -498,25 +673,38 @@ public final class AIWholeSentenceController {
     public func handleCoreResponse(
         preedit: String,
         rawPreedit: String = "",
+        aiInput: AIPinyinInputDTO? = nil,
         controllerKey: ObjectIdentifier,
         client: IMKTextInput,
         pinyinComplete: Bool = true
     ) {
         let gatesPass = isEligible(
             preedit: preedit,
+            aiInput: aiInput,
             controllerKey: controllerKey,
             pinyinComplete: pinyinComplete
+        )
+        let effectiveRaw = effectiveRawPreedit(
+            rawPreedit,
+            aiInput: aiInput,
+            preedit: preedit
         )
         let action = AIWholeSentencePolicy.coreResponseAction(
             preedit: preedit,
             activeSessionPreedit: activeSession?.preedit,
-            rawPreedit: rawPreedit,
+            rawPreedit: effectiveRaw,
             activeSessionRawPreedit: activeSession?.rawPreedit,
             controllerMatches: activeSession?.controllerKey == controllerKey,
             phase: tracker.phase,
             gatesPass: gatesPass,
-            pinyinComplete: pinyinComplete,
-            activeSessionComplete: activeSession?.pinyinComplete ?? true
+            pinyinComplete: AIWholeSentencePolicy.coreCompleteness(
+                aiInput: aiInput,
+                pinyinComplete: pinyinComplete
+            ),
+            activeSessionComplete: AIWholeSentencePolicy.coreCompleteness(
+                aiInput: activeSession?.aiInput,
+                pinyinComplete: activeSession?.pinyinComplete ?? true
+            )
         )
         switch action {
         case .keep:
@@ -527,7 +715,8 @@ public final class AIWholeSentenceController {
             clear()
             schedule(
                 preedit: preedit,
-                rawPreedit: rawPreedit,
+                rawPreedit: effectiveRaw,
+                aiInput: aiInput,
                 controllerKey: controllerKey,
                 client: client,
                 pinyinComplete: pinyinComplete
@@ -548,14 +737,18 @@ public final class AIWholeSentenceController {
     public func clear() {
         debounceTask?.cancel()
         debounceTask = nil
+        configRetryTask?.cancel()
+        configRetryTask = nil
         let cancelledRequestID = tracker.clear()
         requestIDForDeinit = 0
         if let cancelledRequestID, cancelledRequestID != 0 {
             chime_llm_cancel(cancelledRequestID)
         }
         activeSession = nil
-        CandidatePanel.shared.setAISuggestion(nil)
+        CandidatePanel.shared.setAISuggestions([])
         CandidatePanel.shared.onAcceptAISuggestion = nil
+        CandidatePanel.shared.onSelectAISuggestion = nil
+        CandidatePanel.shared.onCycleAISuggestion = nil
     }
 
     /// Accepts the current AI suggestion for plain Tab or a click on the AI pill. Returns false
@@ -568,10 +761,23 @@ public final class AIWholeSentenceController {
         guard tracker.phase == .suggested, tracker.suggestion != nil else {
             return false
         }
-        guard ChimeEngineBridge.shared.hadMarkedPreedit(for: controllerKey),
-            CandidatePanel.shared.isVisible,
+        guard ChimeEngineBridge.shared.hadMarkedPreedit(for: controllerKey) else {
+            clear()
+            return false
+        }
+        guard CandidatePanel.shared.isVisible else {
+            clear()
+            return false
+        }
+        // Grid-expanded panels hide the AI row while retaining state: let Tab go to Rime and
+        // keep the suggestions intact so collapsing the grid restores them.
+        guard CandidatePanel.shared.hasVisibleAISuggestion else {
+            return false
+        }
+        guard
             isEligible(
                 preedit: session.preedit,
+                aiInput: session.aiInput,
                 controllerKey: controllerKey,
                 pinyinComplete: session.pinyinComplete
             ),
@@ -592,7 +798,9 @@ public final class AIWholeSentenceController {
             ?? ChimeEngineBridge.shared.caretRect(for: controllerKey)
         activeSession = nil
         CandidatePanel.shared.onAcceptAISuggestion = nil
-        CandidatePanel.shared.setAISuggestion(nil)
+        CandidatePanel.shared.onSelectAISuggestion = nil
+        CandidatePanel.shared.onCycleAISuggestion = nil
+        CandidatePanel.shared.setAISuggestions([])
 
         _ = ChimeEngineBridge.shared.commitComposition(controllerKey: controllerKey)
         // `insertText` with NSNotFound replacement finishes the marked composition natively;
@@ -605,13 +813,78 @@ public final class AIWholeSentenceController {
             into: client
         )
         ChimeEngineBridge.shared.setHadMarkedPreedit(for: controllerKey, value: false)
-        CandidatePanel.shared.setAISuggestion(nil)
+        CandidatePanel.shared.setAISuggestions([])
         CandidatePanel.shared.hide()
         StatusToastPanel.shared.show(badge: "✨ AI 整句已上屏", caretRect: anchor)
         return true
     }
 
+    /// True while the active composition currently owns at least one *visible* AI candidate.
+    /// Grid-expanded/hidden panels hide the AI row while retaining state, so the action hotkey
+    /// must fall back to its normal passthrough/palette semantics there.
+    public func hasSuggestions(for controllerKey: ObjectIdentifier) -> Bool {
+        guard let session = activeSession, session.controllerKey == controllerKey,
+            tracker.phase == .suggested, !tracker.suggestions.isEmpty,
+            ChimeEngineBridge.shared.hadMarkedPreedit(for: controllerKey),
+            CandidatePanel.shared.hasVisibleAISuggestion
+        else {
+            return false
+        }
+        return true
+    }
+
+    /// Cycles the active candidate list with wrap-around. A single candidate consumes the hotkey
+    /// with a no-op so it never falls through to the action palette/core.
+    @discardableResult
+    public func cycleSuggestion(delta: Int, controllerKey: ObjectIdentifier) -> Bool {
+        guard let session = activeSession, session.controllerKey == controllerKey,
+            tracker.phase == .suggested, !tracker.suggestions.isEmpty,
+            CandidatePanel.shared.hasVisibleAISuggestion
+        else {
+            return false
+        }
+        if tracker.suggestions.count > 1 {
+            tracker.cycleSuggestion(delta: delta)
+            CandidatePanel.shared.selectAISuggestion(index: tracker.selectedIndex)
+        }
+        return true
+    }
+
     // MARK: - Debounce / streaming
+
+    private func scheduleConfigRetry(
+        preedit: String,
+        rawPreedit: String,
+        aiInput: AIPinyinInputDTO?,
+        controllerKey: ObjectIdentifier,
+        client: IMKTextInput,
+        pinyinComplete: Bool
+    ) {
+        configRetryTask?.cancel()
+        configRetryTask = Task { [weak self] in
+            // App activation may load the engine/config asynchronously; stay alive long enough
+            // for the first composition after switching back to Chime to still get AI candidates.
+            for _ in 0..<30 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                if Task.isCancelled { return }
+                guard let self else { return }
+                if LLMSettingsStore.shared.isLoaded {
+                    self.configRetryTask = nil
+                    self.schedule(
+                        preedit: preedit,
+                        rawPreedit: rawPreedit,
+                        aiInput: aiInput,
+                        controllerKey: controllerKey,
+                        client: client,
+                        pinyinComplete: pinyinComplete
+                    )
+                    return
+                }
+                LLMSettingsStore.shared.ensureLoaded()
+            }
+            self?.configRetryTask = nil
+        }
+    }
 
     private func debounceFired(generation: UInt64) {
         debounceTask = nil
@@ -623,6 +896,7 @@ public final class AIWholeSentenceController {
         guard
             isEligible(
                 preedit: session.preedit,
+                aiInput: session.aiInput,
                 controllerKey: session.controllerKey,
                 pinyinComplete: session.pinyinComplete
             ),
@@ -656,16 +930,31 @@ public final class AIWholeSentenceController {
                 }
             }
         }
+        let metaJSON: String =
+            if let input = session.aiInput, let encoded = input.encodedJSONString() {
+                encoded
+            } else {
+                AIPinyinInputDTO.fallback(
+                    preedit: session.preedit,
+                    rawPreedit: session.rawPreedit,
+                    pinyinComplete: session.pinyinComplete
+                ).encodedJSONString() ?? "{}"
+            }
         let raw = Unmanaged.passRetained(callbackContext).toOpaque()
         let requestID: UInt64 = preedit.withCString { pinyinC in
             context.withCString { contextC in
-                chime_llm_convert_pinyin_stream(
-                    pinyinC,
-                    contextC,
-                    nil,
-                    aiWholeSentenceStreamCallback,
-                    raw
-                )
+                metaJSON.withCString { metaC in
+                    chime_llm_convert_pinyin_candidates_stream(
+                        pinyinC,
+                        contextC,
+                        metaC,
+                        3,
+                        nil,
+                        nil,
+                        aiWholeSentenceStreamCallback,
+                        raw
+                    )
+                }
             }
         }
         if requestID == 0 {
@@ -710,14 +999,16 @@ public final class AIWholeSentenceController {
         case .failed:
             requestIDForDeinit = 0
             clear()
-        case .suggested(let text):
+        case .suggested:
             requestIDForDeinit = 0
             guard CandidatePanel.shared.isVisible,
                 isEligible(
                     preedit: session.preedit,
+                    aiInput: session.aiInput,
                     controllerKey: session.controllerKey,
                     pinyinComplete: session.pinyinComplete
-                )
+                ),
+                !tracker.suggestions.isEmpty
             else {
                 clear()
                 return
@@ -725,31 +1016,66 @@ public final class AIWholeSentenceController {
             CandidatePanel.shared.onAcceptAISuggestion = { [weak self] in
                 self?.acceptFromPanel()
             }
-            CandidatePanel.shared.setAISuggestion(text)
+            CandidatePanel.shared.onSelectAISuggestion = { [weak self] index in
+                self?.acceptFromPanel(index: index)
+            }
+            CandidatePanel.shared.onCycleAISuggestion = { [weak self] delta in
+                self?.cycleFromPanel(delta: delta)
+            }
+            CandidatePanel.shared.setAISuggestions(tracker.suggestions)
         }
     }
 
     private func isEligible(
         preedit: String,
+        aiInput: AIPinyinInputDTO? = nil,
         controllerKey: ObjectIdentifier,
         pinyinComplete: Bool = true
     ) -> Bool {
         let config = LLMSettingsStore.shared.config
+        let isLoaded = LLMSettingsStore.shared.isLoaded
+        let isInlineEnglish = ChimeEngineBridge.shared.isInlineEnglish(controllerKey: controllerKey)
+        let secure = IsSecureEventInputEnabled()
+        let hasMarkedPreedit = ChimeEngineBridge.shared.hadMarkedPreedit(for: controllerKey)
+        if let aiInput {
+            return AIWholeSentencePolicy.shouldSchedule(
+                input: aiInput,
+                config: config,
+                isLoaded: isLoaded,
+                isInlineEnglish: isInlineEnglish,
+                secureInput: secure,
+                hasMarkedPreedit: hasMarkedPreedit
+            )
+        }
         return AIWholeSentencePolicy.shouldSchedule(
             preedit: preedit,
             config: config,
-            isLoaded: LLMSettingsStore.shared.isLoaded,
-            isInlineEnglish: ChimeEngineBridge.shared.isInlineEnglish(
-                controllerKey: controllerKey),
-            secureInput: IsSecureEventInputEnabled(),
-            hasMarkedPreedit: ChimeEngineBridge.shared.hadMarkedPreedit(
-                for: controllerKey),
+            isLoaded: isLoaded,
+            isInlineEnglish: isInlineEnglish,
+            secureInput: secure,
+            hasMarkedPreedit: hasMarkedPreedit,
             pinyinComplete: pinyinComplete
         )
     }
 
-    private func acceptFromPanel() {
+    private func effectiveRawPreedit(
+        _ rawPreedit: String,
+        aiInput: AIPinyinInputDTO?,
+        preedit: String
+    ) -> String {
+        if !rawPreedit.isEmpty { return rawPreedit }
+        if let aiInput, !aiInput.raw.isEmpty { return aiInput.raw }
+        return preedit
+    }
+
+    private func acceptFromPanel(index: Int? = nil) {
         guard let session = activeSession else { return }
+        if let index { tracker.selectSuggestion(index: index) }
         _ = acceptIfAvailable(controllerKey: session.controllerKey, client: session.client)
+    }
+
+    private func cycleFromPanel(delta: Int) {
+        guard let session = activeSession else { return }
+        _ = cycleSuggestion(delta: delta, controllerKey: session.controllerKey)
     }
 }

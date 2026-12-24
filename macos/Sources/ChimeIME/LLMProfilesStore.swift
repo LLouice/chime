@@ -35,11 +35,12 @@ public struct SecurityKeychainBackend: LLMKeychainBackend, Sendable {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account
+            kSecAttrAccount as String: account,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
         ]
         let attributes: [String: Any] = [
             kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
         ]
         let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if updateStatus == errSecSuccess {
@@ -71,7 +72,10 @@ public struct SecurityKeychainBackend: LLMKeychainBackend, Sendable {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            // Read-only fallback paths must return promptly when the login keychain is
+            // locked instead of opening SecurityAgent over the host app.
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
         ]
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
@@ -91,7 +95,8 @@ public struct SecurityKeychainBackend: LLMKeychainBackend, Sendable {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account
+            kSecAttrAccount as String: account,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
         ]
         let status = SecItemDelete(query as CFDictionary)
         if status == errSecSuccess || status == errSecItemNotFound {
@@ -137,7 +142,7 @@ public struct LLMKeychainStore: Sendable {
     public func readResult(account: String) -> LLMKeychainReadResult {
         do {
             guard let value = try get(account: account),
-                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else {
                 return .missing
             }
@@ -273,7 +278,8 @@ public enum LLMProfilesLoadResult: Equatable, Sendable {
 /// Persists non-secret provider profiles as `llm_profiles.json` (atomic, 0600).
 public final class LLMProfilesStore: @unchecked Sendable {
     public static var defaultFileURL: URL {
-        let home = ProcessInfo.processInfo.environment["HOME"]
+        let home =
+            ProcessInfo.processInfo.environment["HOME"]
             .flatMap { $0.isEmpty ? nil : $0 }
             ?? NSHomeDirectory()
         return URL(fileURLWithPath: home)
@@ -455,8 +461,8 @@ public enum LLMProfilesBootstrapper {
         // Existing profiles file is the source of truth: apply active connection fields + key,
         // preserve global fields, and materialize/repair llm.toml when it diverges.
         if case .document(let doc) = loadResult,
-           let activeIndex = doc.profiles.firstIndex(where: { $0.id == doc.active_profile_id })
-               ?? doc.profiles.indices.first
+            let activeIndex = doc.profiles.firstIndex(where: { $0.id == doc.active_profile_id })
+                ?? doc.profiles.indices.first
         {
             let active = doc.profiles[activeIndex]
             var config = loaded
@@ -464,7 +470,8 @@ public enum LLMProfilesBootstrapper {
 
             var warning: String?
             let loadedMatchesActiveAccount = loadedAccount.isEmpty || loadedAccount == active.id
-            let plaintextFallbackKey: String? = (loadedMatchesActiveAccount && hasLoadedKey)
+            let plaintextFallbackKey: String? =
+                (loadedMatchesActiveAccount && hasLoadedKey)
                 ? loadedKey
                 : nil
 
@@ -484,7 +491,9 @@ public enum LLMProfilesBootstrapper {
             var keychainReady = activeKey != nil
             var migrated = false
 
-            if activeKey == nil, case .missing = activeKeyResult, let fallback = plaintextFallbackKey {
+            if activeKey == nil, case .missing = activeKeyResult,
+                let fallback = plaintextFallbackKey
+            {
                 do {
                     try store.keychain.set(fallback, account: active.id)
                     keychainReady = true
@@ -512,7 +521,7 @@ public enum LLMProfilesBootstrapper {
             let consistent = fieldsMatch && accountMatches && keyFileConsistent && !migrated
 
             if !consistent, keychainReady,
-               !resolvedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                !resolvedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             {
                 var materialized = config
                 materialized.api_key = ""

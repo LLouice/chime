@@ -58,6 +58,7 @@ Chime 已经拥有成熟、低延迟的中文拼音输入底座（Rime/神经拼
 
 - **换一个 / 备选循环 + 内联 diff（M2a 已完成代码/headless；真机 UI 待解锁）**：同任务/原文/生成配置结果存内存 LRU（newest-first、去重、4/键、24 键、进程内不落盘、key 不含 API key）；再次触发同动作命中缓存不请求网络；面板「⇄ 换一个」或再次按动作热键循环备选，缓存耗尽带排除说明（独立 extra_instruction 通道，保留任务默认指令；polish/translate/summarize/rewrite/convert 全支持）请求新备选，失败/流式取消/非流式 running no-op 处理；完成态 polish/rewrite 显示内联 diff（插入绿底、删除红色删除线），流式/错误/超长回退普通文本；测试 18 Rust/17 FFI/120 Swift 全绿；双盲 review 修复 prompt 默认指令、convert 排除说明、计数重置、滚动与请求堆积等问题。
 - **双拼自动整句（M2b1 已完成代码/headless；真机 UI 待解锁）**：`EngineResponse` 新增 `pinyin_text`（双拼按键 best-effort 还原全拼，英文/代码 code-switch 保留 raw，`lo`→`luo`）与 `pinyin_complete`（奇数尾键不触发）；Swift 用 full pinyin 门控/请求，raw-first 上下文剥离，保持 Full 行为；`min_chars` 文案改为“最少全拼字母数”并注明双拼按全拼计；core 56 / Swift 123 tests 全绿；锁屏待真机验证。
+- **智能模糊/双拼/简拼/声母/混合 + 自动整句多候选（M2d 已完成 headless + 真机 demo）**：core 新增 `AiPinyinInput` 结构化证据（schema/raw/pinyin/tokens/hints/简拼/双拼单键/trailing_initial/likely_english/CJK/fuzzy_enabled）；全拼超级简拼、混合简拼、双拼+单键声母、双拼 `v`/键面簇、模糊 hints、英文代码保留；LLM 新 prompt + `chime_llm_convert_pinyin_candidates_stream` 单请求最多 3 候选（line/JSON lenient parser、去重、cap、reasoning 预算 1024），候选 final JSON；AI 行单行当前候选 + `‹ 1/N ›` 点击/动作热键循环，`Tab` 采用当前，5x5 网格展开隐藏 AI 行，动作热键在拼写中切换候选不打开胶囊；配置加载异步时 6s 重试；测试 core 60 / llm 27 / ffi 26 / Swift 179 全绿；真机验证 `nhsj`(简拼/声母 1/3 切换/Tab 上屏/撤销)、`zongguo`(模糊)、`nihaosj`(混拼)、`nihaochrome`(混代码)、小鹤 `vsgo`(中国 1/3)。
 - **润色风格菜单**：仅改错字语法 / 口语去水精简 / 职场专业 / 委婉高情商 / 换语言；设置中可选默认风格。
 - **解释模式**：只读浮层，速览 / 生词 / 潜台词分层；支持选中内容、当前句、剪贴板；多语言输出。
 - **增量转换与个人记忆**：末尾续写只转换新增片段；记住人名/专有词/永不转换英文词；按应用偏好。

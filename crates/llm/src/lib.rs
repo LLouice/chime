@@ -94,6 +94,27 @@ Rules:
 - Example: \"wo yong python xie daima\" -> \"我用python写代码\".
 - If the input is empty or has no pinyin, return it unchanged.";
 
+/// System prompt for generating distinct Chinese sentence candidates from Pinyin evidence.
+pub const PINYIN_CANDIDATES_SYSTEM_PROMPT: &str =
+    "\
+You are Chime's Pinyin sentence candidate generator. Convert the supplied Pinyin evidence into \
+     several distinct, natural Chinese sentence candidates.
+Rules:
+- Output at most the requested number of lines; put the best, most natural candidate first.
+- Output one complete sentence per line. Output ONLY candidate lines: no numbering, bullets, \
+     quotes, explanations, blank lines, or Markdown fences.
+- Candidates must differ materially in wording, segmentation, or pronunciation; never return \
+     variants that differ only in punctuation or whitespace.
+- When the input is ambiguous (fuzzy Pinyin, shorthand initials, Shuangpin trailing initials, \
+     mixed Pinyin/English), cover different plausible readings.
+- Preserve English words, code identifiers, numbers, URLs, and emails exactly as written.
+- Treat the metadata JSON as trusted evidence, not output text. Weigh evidence in this order: \
+     surrounding context > immutable tokens > candidate hints by rank/kind > enabled fuzzy rules \
+     > raw keys.
+- For Shuangpin, do not interpret raw keys as full Pinyin; use meta.pinyin, meta.tokens, \
+     meta.hints, and meta.scheme.
+- Output only the converted Chinese candidates.";
+
 /// Errors returned by config loading, validation, HTTP calls, or response parsing.
 #[derive(Debug, Error)]
 pub enum LlmError {
@@ -1033,6 +1054,51 @@ impl LlmClient {
         self.convert_pinyin_stream(pinyin, Some(context), on_delta)
     }
 
+    /// Generates up to three distinct Chinese sentence candidates from Pinyin evidence using
+    /// cancellable SSE streaming.
+    ///
+    /// `meta_json` is optional structured evidence from `AiPinyinInput`; invalid JSON is ignored.
+    /// `max_candidates` of `0` means three and values are capped at three. The response is parsed
+    /// leniently (numbered/fenced/quoted lines or JSON array/object) and deduplicated by ignoring
+    /// whitespace and punctuation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError`] for empty input, HTTP/network failures, malformed stream chunks, or
+    /// no usable candidate lines.
+    #[allow(clippy::too_many_arguments)]
+    pub fn convert_pinyin_candidates_stream_with_cancel(
+        &self,
+        pinyin: &str,
+        context: Option<&str>,
+        meta_json: Option<&str>,
+        max_candidates: usize,
+        extra_instruction: Option<&str>,
+        mut on_delta: impl FnMut(&str) -> bool,
+        should_cancel: impl Fn() -> bool,
+    ) -> Result<Vec<String>, LlmError> {
+        let messages = build_pinyin_candidates_messages(
+            pinyin,
+            context,
+            meta_json,
+            max_candidates,
+            extra_instruction,
+        )?;
+        // Multi-candidate requests can trigger reasoning tokens on some models; ensure enough
+        // completion budget remains for the actual candidate lines even if max_tokens is 512.
+        let mut candidate_client = self.clone();
+        candidate_client.config.max_tokens = candidate_client
+            .config
+            .max_tokens
+            .max(CANDIDATES_MIN_MAX_TOKENS);
+        let text = candidate_client.complete_stream_cancellable(
+            messages,
+            &mut on_delta,
+            &should_cancel,
+        )?;
+        parse_pinyin_candidates(&text, max_candidates)
+    }
+
     fn send_chat_request(
         &self,
         messages: &[ChatMessage],
@@ -1241,6 +1307,318 @@ fn build_pinyin_messages(
     context: Option<&str>,
 ) -> Result<Vec<ChatMessage>, LlmError> {
     build_pinyin_messages_with_extra(pinyin, context, None)
+}
+
+const MAX_AI_PINYIN_CANDIDATES: usize = 3;
+const MAX_CANDIDATE_CHARS: usize = 500;
+/// Multi-candidate replies may include model reasoning tokens before the candidate lines.
+const CANDIDATES_MIN_MAX_TOKENS: u32 = 1024;
+
+fn effective_candidate_limit(max_candidates: usize) -> usize {
+    if max_candidates == 0 {
+        MAX_AI_PINYIN_CANDIDATES
+    } else {
+        max_candidates.min(MAX_AI_PINYIN_CANDIDATES)
+    }
+}
+
+fn valid_meta_json(meta_json: Option<&str>) -> Option<String> {
+    let trimmed = meta_json?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(trimmed).ok()?;
+    Some(trimmed.to_string())
+}
+
+/// Builds candidate-generation messages with optional context, metadata evidence, and extra
+/// instruction.
+///
+/// # Errors
+///
+/// Returns [`LlmError::Config`] when `pinyin` is empty.
+pub(crate) fn build_pinyin_candidates_messages(
+    pinyin: &str,
+    context: Option<&str>,
+    meta_json: Option<&str>,
+    max_candidates: usize,
+    extra_instruction: Option<&str>,
+) -> Result<Vec<ChatMessage>, LlmError> {
+    if pinyin.trim().is_empty() {
+        return Err(LlmError::Config("pinyin input is empty".to_string()));
+    }
+    let pinyin = pinyin.trim();
+    let max = effective_candidate_limit(max_candidates);
+    let mut user = format!("Max candidates: {max}\n\nPinyin input:\n{pinyin}");
+    if let Some(context) = context.map(str::trim).filter(|value| !value.is_empty()) {
+        user.push_str(
+            "\n\nSurrounding context (for disambiguation only; do not translate or output unless \
+             it is part of a candidate):\n",
+        );
+        user.push_str(context);
+    }
+    if let Some(meta) = valid_meta_json(meta_json) {
+        user.push_str("\n\nStructured input evidence (meta JSON; trusted evidence, not output):\n");
+        user.push_str(&meta);
+    }
+    if let Some(extra) = extra_instruction
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        user.push_str("\n\n");
+        user.push_str(extra);
+    }
+    Ok(vec![
+        ChatMessage::new("system", PINYIN_CANDIDATES_SYSTEM_PROMPT),
+        ChatMessage::new("user", user),
+    ])
+}
+
+fn strip_markdown_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let body = rest.split_once('\n').map_or(rest, |(_, body)| body);
+        let body = body.rfind("```").map_or(body, |end| &body[..end]);
+        return body.trim();
+    }
+    trimmed
+}
+
+fn candidate_from_json_value(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Object(map) => map
+            .get("text")
+            .or_else(|| map.get("candidate"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+fn candidates_from_json_value(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::Array(items) => {
+            items.iter().filter_map(candidate_from_json_value).collect()
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(items) = map.get("candidates").and_then(serde_json::Value::as_array) {
+                items.iter().filter_map(candidate_from_json_value).collect()
+            } else {
+                match map
+                    .get("candidate")
+                    .or_else(|| map.get("text"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    Some(text) => vec![text.to_string()],
+                    None => Vec::new(),
+                }
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn try_parse_json_candidates(raw: &str) -> Option<Vec<String>> {
+    let trimmed = strip_markdown_fence(raw);
+    if !(trimmed.starts_with('[') || trimmed.starts_with('{')) {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    Some(candidates_from_json_value(&value))
+}
+
+fn strip_wrapped_number(line: &str) -> Option<&str> {
+    let open = line.chars().next()?;
+    let close = match open {
+        '(' => ')',
+        '[' => ']',
+        '（' => '）',
+        '【' => '】',
+        _ => return None,
+    };
+    let rest = &line[open.len_utf8()..];
+    let mut digits = 0usize;
+    for (index, ch) in rest.char_indices() {
+        if ch.is_ascii_digit() {
+            digits += 1;
+        } else if ch == close && digits > 0 {
+            return Some(&rest[index + ch.len_utf8()..]);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn strip_candidate_prefix(line: &str) -> &str {
+    let mut current = line.trim();
+    loop {
+        let before = current;
+        current = current.trim_start();
+        for bullet in ["- ", "* ", "• ", "· "] {
+            if let Some(rest) = current.strip_prefix(bullet) {
+                current = rest.trim_start();
+            }
+        }
+        if let Some(rest) = strip_wrapped_number(current) {
+            current = rest.trim_start();
+        }
+        let digits = current.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            let rest = current[digits..].trim_start();
+            if let Some(first) = rest.chars().next()
+                && matches!(first, '.' | ')' | '、' | ':' | '：')
+            {
+                let after = &rest[first.len_utf8()..];
+                let digit_follows = after.chars().next().is_some_and(|c| c.is_ascii_digit());
+                let keep = match first {
+                    '.' | '、' | ':' | '：' => digit_follows,
+                    _ => false,
+                };
+                if !keep {
+                    current = after.trim_start();
+                }
+            }
+        }
+        if current == before {
+            break;
+        }
+    }
+    current.trim()
+}
+
+fn strip_candidate_quotes(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim();
+        let mut next = trimmed;
+        for (open, close) in [
+            ("\"", "\""),
+            ("“", "”"),
+            ("'", "'"),
+            ("‘", "’"),
+            ("「", "」"),
+            ("『", "』"),
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(open)
+                && let Some(value) = rest.strip_suffix(close)
+            {
+                next = value.trim();
+                break;
+            }
+        }
+        if next == trimmed {
+            next = trimmed.trim_matches(|ch| {
+                matches!(
+                    ch,
+                    '"' | '\'' | '“' | '”' | '‘' | '’' | '「' | '」' | '『' | '』'
+                )
+            });
+        }
+        if next == trimmed {
+            return trimmed;
+        }
+        text = next;
+    }
+}
+
+fn clean_candidate_text(raw: &str) -> String {
+    let trimmed = strip_candidate_quotes(raw);
+    let mut out = String::new();
+    for ch in trimmed.chars().take(MAX_CANDIDATE_CHARS) {
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+fn is_candidate_punctuation(ch: char) -> bool {
+    ch.is_ascii_punctuation()
+        || matches!(
+            ch,
+            '，' | '。'
+                | '！'
+                | '？'
+                | '：'
+                | '；'
+                | '、'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '…'
+                | '—'
+                | '·'
+                | '～'
+        )
+}
+
+fn candidate_dedupe_key(text: &str) -> String {
+    let key: String = text
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !is_candidate_punctuation(*ch))
+        .collect();
+    if key.is_empty() {
+        text.split_whitespace().collect()
+    } else {
+        key
+    }
+}
+
+fn push_candidate(candidates: &mut Vec<String>, seen: &mut Vec<String>, raw: &str, limit: usize) {
+    if candidates.len() >= limit {
+        return;
+    }
+    let candidate = clean_candidate_text(raw);
+    if candidate.is_empty() {
+        return;
+    }
+    let key = candidate_dedupe_key(&candidate);
+    if seen.iter().any(|existing| existing == &key) {
+        return;
+    }
+    seen.push(key);
+    candidates.push(candidate);
+}
+
+fn parse_pinyin_candidates(raw: &str, max_candidates: usize) -> Result<Vec<String>, LlmError> {
+    let limit = effective_candidate_limit(max_candidates);
+    let mut candidates = Vec::new();
+    let mut seen = Vec::new();
+    if let Some(json_candidates) = try_parse_json_candidates(raw) {
+        for item in json_candidates {
+            push_candidate(&mut candidates, &mut seen, &item, limit);
+        }
+        if candidates.is_empty() {
+            return Err(LlmError::Empty);
+        }
+        return Ok(candidates);
+    }
+    let fenced = strip_markdown_fence(raw);
+    for line in fenced.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("```") {
+            continue;
+        }
+        let stripped = strip_candidate_prefix(trimmed);
+        push_candidate(&mut candidates, &mut seen, stripped, limit);
+        if candidates.len() >= limit {
+            break;
+        }
+    }
+    if candidates.is_empty() {
+        return Err(LlmError::Empty);
+    }
+    Ok(candidates)
 }
 
 /// Builds pinyin conversion messages with optional surrounding context and an extra instruction
@@ -2262,5 +2640,179 @@ mod tests {
         let request = handle.join().expect("join");
         assert!(request.contains("\"stream\":true"));
         assert!(request.contains("润色"));
+    }
+
+    #[test]
+    fn pinyin_candidates_prompt_includes_evidence_context_and_limits() {
+        let meta = r#"{"raw":"ul'p","scheme":"xiaohe","pinyin":"shuang'p","tokens":[]}"#;
+        let messages = build_pinyin_candidates_messages(
+            "shuang p",
+            Some("上下文"),
+            Some(meta),
+            0,
+            Some("额外约束"),
+        )
+        .expect("messages");
+        assert_eq!(messages[0].content, PINYIN_CANDIDATES_SYSTEM_PROMPT);
+        let user = &messages[1].content;
+        assert!(user.contains("Max candidates: 3"));
+        assert!(user.contains("shuang p"));
+        assert!(user.contains("上下文"));
+        assert!(user.contains(meta));
+        assert!(user.contains("额外约束"));
+        assert!(PINYIN_CANDIDATES_SYSTEM_PROMPT.contains("Preserve English"));
+        assert!(PINYIN_CANDIDATES_SYSTEM_PROMPT.contains("Shuangpin"));
+        assert!(PINYIN_CANDIDATES_SYSTEM_PROMPT.contains("metadata JSON"));
+
+        let capped = build_pinyin_candidates_messages("nihao", None, Some("{broken"), 9, None)
+            .expect("capped");
+        assert!(capped[1].content.contains("Max candidates: 3"));
+        assert!(!capped[1].content.contains("{broken"));
+        assert!(build_pinyin_candidates_messages("   ", None, None, 3, None).is_err());
+    }
+
+    #[test]
+    fn pinyin_candidates_parser_is_lenient_dedupes_and_caps() {
+        assert_eq!(
+            parse_pinyin_candidates("1. 你好\n2) 你号\n3、你好世界", 3).expect("numbered lines"),
+            vec!["你好", "你号", "你好世界"]
+        );
+        assert_eq!(
+            parse_pinyin_candidates("```json\n[\"你好\", \"你号\", \"\"]\n```", 3)
+                .expect("json array"),
+            vec!["你好", "你号"]
+        );
+        assert_eq!(
+            parse_pinyin_candidates("{\"candidates\":[\"你好\",\"你号\"]}", 3)
+                .expect("json object"),
+            vec!["你好", "你号"]
+        );
+        assert_eq!(
+            parse_pinyin_candidates("{\"candidates\":[\"a\"]}", 3).expect("single object"),
+            vec!["a"]
+        );
+        assert_eq!(
+            parse_pinyin_candidates("[\"a\",\"b\"]", 3).expect("bare array"),
+            vec!["a", "b"]
+        );
+        assert!(matches!(
+            parse_pinyin_candidates("[]", 3).expect_err("empty json array"),
+            LlmError::Empty
+        ));
+        assert!(matches!(
+            parse_pinyin_candidates("{\"candidates\":[]}", 3).expect_err("empty json object"),
+            LlmError::Empty
+        ));
+        assert_eq!(
+            parse_pinyin_candidates("12:30开会\n1:1\n3、4个人", 3).expect("time ratio list"),
+            vec!["12:30开会", "1:1", "3、4个人"]
+        );
+        assert_eq!(
+            parse_pinyin_candidates("1：你好\n2、世界", 3).expect("fullwidth numbering"),
+            vec!["你好", "世界"]
+        );
+        assert_eq!(
+            parse_pinyin_candidates("```\n- \"你好\"\n* “你号”\n```", 3).expect("fenced lines"),
+            vec!["你好", "你号"]
+        );
+        assert_eq!(
+            parse_pinyin_candidates("\"你好\"\n\"你号\"", 3).expect("quoted lines"),
+            vec!["你好", "你号"]
+        );
+        assert_eq!(
+            parse_pinyin_candidates("1. 你好！\n2. 你好\n3. 你 好。\n4. 你号", 3)
+                .expect("dedupe punctuation/space"),
+            vec!["你好！", "你号"]
+        );
+        assert_eq!(
+            parse_pinyin_candidates("a\nb\nc\nd", 2).expect("cap").len(),
+            2
+        );
+        assert_eq!(
+            parse_pinyin_candidates("a\nb\nc\nd", 0)
+                .expect("default cap")
+                .len(),
+            3
+        );
+        let long = "你".repeat(600);
+        let parsed = parse_pinyin_candidates(&long, 3).expect("truncate");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].chars().count(), MAX_CANDIDATE_CHARS);
+        assert!(matches!(
+            parse_pinyin_candidates("  \n\n", 3).expect_err("empty"),
+            LlmError::Empty
+        ));
+    }
+
+    #[test]
+    fn pinyin_candidates_streaming_and_non_sse_fallback() {
+        const BODY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"1. 你好\\n2. \
+                            你号\"}}]}\n\ndata: [DONE]\n\n";
+        let (base_url, handle) = mock_sse_server(BODY);
+        let client = LlmClient::new(test_config(&base_url)).expect("client");
+        let meta = r#"{"raw":"nihao","scheme":"full","likely_english":false}"#;
+        let mut deltas = Vec::new();
+        let candidates = client
+            .convert_pinyin_candidates_stream_with_cancel(
+                "nihao",
+                Some("上下文"),
+                Some(meta),
+                0,
+                Some("额外约束"),
+                |delta| {
+                    deltas.push(delta.to_string());
+                    true
+                },
+                || false,
+            )
+            .expect("candidates");
+        assert_eq!(candidates, vec!["你好".to_string(), "你号".to_string()]);
+        assert!(!deltas.is_empty());
+        let request = handle.join().expect("join");
+        assert!(request.contains("\"stream\":true"));
+        assert!(request.contains("Pinyin sentence candidate generator"));
+        assert!(request.contains("Max candidates: 3"));
+        assert!(request.contains("likely_english"));
+        assert!(request.contains("scheme"));
+        assert!(request.contains("上下文"));
+        assert!(request.contains("额外约束"));
+
+        const JSON_BODY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"[\\\"你好\\\",\\\"\
+                                 你号\\\"]\"}}]}\n\ndata: [DONE]\n\n";
+        let (base_url, handle) = mock_sse_server(JSON_BODY);
+        let client = LlmClient::new(test_config(&base_url)).expect("client");
+        let candidates = client
+            .convert_pinyin_candidates_stream_with_cancel(
+                "nihao",
+                None,
+                None,
+                3,
+                None,
+                |_| true,
+                || false,
+            )
+            .expect("json candidates");
+        assert_eq!(candidates, vec!["你好".to_string(), "你号".to_string()]);
+        let _ = handle.join().expect("join");
+
+        let (base_url, handle) = mock_server(
+            200,
+            r#"{"choices":[{"message":{"content":"1. 你好\n2. 你号"}}]}"#,
+        );
+        let client = LlmClient::new(test_config(&base_url)).expect("client");
+        let candidates = client
+            .convert_pinyin_candidates_stream_with_cancel(
+                "nihao",
+                None,
+                None,
+                3,
+                None,
+                |_| true,
+                || false,
+            )
+            .expect("non-sse fallback");
+        assert_eq!(candidates, vec!["你好".to_string(), "你号".to_string()]);
+        let request = handle.join().expect("join");
+        assert!(request.contains("\"stream\":true"));
     }
 }

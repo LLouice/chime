@@ -230,6 +230,17 @@ impl LlmFfiResponse {
     }
 }
 
+/// JSON payload returned by candidate streaming success finals.
+#[derive(Debug, Serialize)]
+struct LlmCandidatesPayload<'a> {
+    candidates: &'a [String],
+}
+
+fn encode_candidates_payload(candidates: &[String]) -> String {
+    serde_json::to_string(&LlmCandidatesPayload { candidates })
+        .unwrap_or_else(|_| "{\"candidates\":[]}".to_string())
+}
+
 /// JSON payload returned by [`chime_llm_config_json`], including the full config object.
 #[derive(Debug, Serialize)]
 struct LlmConfigJsonResponse {
@@ -944,6 +955,76 @@ pub unsafe extern "C" fn chime_llm_convert_pinyin_stream(
             user_data,
         )
     }
+}
+
+/// Converts pinyin into up to three distinct Chinese sentence candidates asynchronously using
+/// SSE streaming callbacks.
+///
+/// Deltas are emitted raw with `kind = 0`; the single final event has `kind = 1` and `status`
+/// `0` (ok), `1` (error), or `2` (cancelled). On success, final `text` is JSON
+/// `{"candidates":[...]}` containing at most three non-empty unique candidates. `max_candidates`
+/// `0` means three and values are capped at three; `meta_json` may be null/empty/invalid and is
+/// then ignored. Returns the non-zero `request_id`, or `0` when `callback` is null.
+///
+/// # Safety
+///
+/// `pinyin`, `context`, `meta_json`, `extra_instruction`, and `config_path` must each be null or
+/// a valid NUL-terminated UTF-8 C string. `callback` must be null or remain callable until the
+/// final callback; `user_data` is passed through unchanged.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn chime_llm_convert_pinyin_candidates_stream(
+    pinyin: *const c_char,
+    context: *const c_char,
+    meta_json: *const c_char,
+    max_candidates: u32,
+    extra_instruction: *const c_char,
+    config_path: *const c_char,
+    callback: Option<ChimeLlmStreamCallback>,
+    user_data: *mut c_void,
+) -> u64 {
+    let Some(callback) = callback else {
+        return 0;
+    };
+    let pinyin = unsafe { opt_cstr_string(pinyin) }.unwrap_or_default();
+    let context = unsafe { opt_cstr_string(context) };
+    let meta_json = unsafe { opt_cstr_string(meta_json) };
+    let limit = usize::try_from(max_candidates).unwrap_or(3);
+    let limit = if limit == 0 { 3 } else { limit.min(3) };
+    let extra_instruction = unsafe { opt_cstr_string(extra_instruction) };
+    let path = unsafe { resolve_config_path(config_path) };
+    start_stream_request(callback, user_data, move |request_id, request, sink| {
+        if pinyin.trim().is_empty() {
+            return StreamOutcome::error("拼音输入为空");
+        }
+        if request.is_cancelled() {
+            return StreamOutcome::cancelled(String::new());
+        }
+        let client = match load_enabled_client(&path) {
+            Ok(client) => client,
+            Err(err) => return StreamOutcome::error(friendly_error(&err, &path)),
+        };
+        let cancel_check = Arc::clone(&request);
+        let result = client.convert_pinyin_candidates_stream_with_cancel(
+            &pinyin,
+            context.as_deref(),
+            meta_json.as_deref(),
+            limit,
+            extra_instruction.as_deref(),
+            |delta| {
+                if cancel_check.is_cancelled() {
+                    return false;
+                }
+                emit_stream_event(sink, request_id, STREAM_KIND_DELTA, STREAM_STATUS_OK, delta);
+                !cancel_check.is_cancelled()
+            },
+            || cancel_check.is_cancelled(),
+        );
+        match result {
+            Ok(candidates) => StreamOutcome::ok(encode_candidates_payload(&candidates)),
+            Err(err) => StreamOutcome::error(friendly_error(&err, &path)),
+        }
+    })
 }
 
 /// Converts pinyin asynchronously using SSE streaming callbacks with optional context and an
@@ -2317,5 +2398,219 @@ mod tests {
         assert_eq!(finals[0].status, STREAM_STATUS_OK);
         assert_eq!(finals[0].text, "明天");
         assert!(events.iter().all(|e| e.request_id == request_id));
+    }
+
+    fn parse_candidates_final(event: &StreamEvent) -> Vec<String> {
+        let value: serde_json::Value = serde_json::from_str(&event.text).expect("candidate JSON");
+        value["candidates"]
+            .as_array()
+            .expect("candidates array")
+            .iter()
+            .map(|item| item.as_str().expect("candidate string").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn convert_pinyin_candidates_stream_numbered_lines_dedupes_and_caps() {
+        const BODY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"1. 你好\\n2. 你号\\n3. \
+                            你好！\\n4. 你好世界\"}}]}\n\ndata: [DONE]\n\n";
+        let (base_url, server) = mock_sse_server(BODY);
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-test\"\n"
+        ));
+        let pinyin = CString::new("nihao").expect("pinyin");
+        let context = CString::new("上下文").expect("context");
+        let meta =
+            CString::new(r#"{"raw":"nihao","scheme":"full","shorthand":false}"#).expect("meta");
+        let extra = CString::new("额外约束").expect("extra");
+        let collector = StreamCollector::new(false);
+        let request_id = unsafe {
+            chime_llm_convert_pinyin_candidates_stream(
+                pinyin.as_ptr(),
+                context.as_ptr(),
+                meta.as_ptr(),
+                0,
+                extra.as_ptr(),
+                c_path.as_ptr(),
+                Some(collect_callback),
+                collector.user_data(),
+            )
+        };
+        assert_ne!(request_id, 0);
+        let events = collector.wait();
+        let request = server.join().expect("join");
+        let finals = final_events(&events);
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].request_id, request_id);
+        assert_eq!(finals[0].status, STREAM_STATUS_OK);
+        assert_eq!(
+            parse_candidates_final(finals[0]),
+            vec!["你好", "你号", "你好世界"]
+        );
+        assert!(!delta_texts(&events).is_empty());
+        assert!(request.contains("\"stream\":true"));
+        assert!(request.contains("Pinyin sentence candidate generator"));
+        assert!(request.contains("Max candidates: 3"));
+        assert!(request.contains("上下文"));
+        assert!(request.contains("额外约束"));
+        assert!(request.contains("shorthand"));
+        assert!(events.iter().all(|e| e.request_id == request_id));
+    }
+
+    #[test]
+    fn convert_pinyin_candidates_stream_parses_fences_json_and_ignores_bad_meta() {
+        const FENCED: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"```\\n1. 你好\\n2. \
+                              你号\\n```\"}}]}\n\ndata: [DONE]\n\n";
+        let (base_url, server) = mock_sse_server(FENCED);
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-test\"\n"
+        ));
+        let pinyin = CString::new("nihao").expect("pinyin");
+        let bad_meta = CString::new("{not json").expect("meta");
+        let collector = StreamCollector::new(false);
+        let request_id = unsafe {
+            chime_llm_convert_pinyin_candidates_stream(
+                pinyin.as_ptr(),
+                std::ptr::null(),
+                bad_meta.as_ptr(),
+                9,
+                std::ptr::null(),
+                c_path.as_ptr(),
+                Some(collect_callback),
+                collector.user_data(),
+            )
+        };
+        assert_ne!(request_id, 0);
+        let events = collector.wait();
+        let request = server.join().expect("join");
+        let finals = final_events(&events);
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].status, STREAM_STATUS_OK);
+        assert_eq!(parse_candidates_final(finals[0]), vec!["你好", "你号"]);
+        assert!(request.contains("Max candidates: 3"));
+        assert!(!request.contains("not json"));
+
+        const JSON_BODY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"[\\\"你好\\\",\\\"\
+                                 你号\\\"]\"}}]}\n\ndata: [DONE]\n\n";
+        let (base_url, server) = mock_sse_server(JSON_BODY);
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-test\"\n"
+        ));
+        let collector = StreamCollector::new(false);
+        let request_id = unsafe {
+            chime_llm_convert_pinyin_candidates_stream(
+                pinyin.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                3,
+                std::ptr::null(),
+                c_path.as_ptr(),
+                Some(collect_callback),
+                collector.user_data(),
+            )
+        };
+        assert_ne!(request_id, 0);
+        let events = collector.wait();
+        let _request = server.join().expect("join");
+        let finals = final_events(&events);
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].status, STREAM_STATUS_OK);
+        assert_eq!(parse_candidates_final(finals[0]), vec!["你好", "你号"]);
+    }
+
+    #[test]
+    fn convert_pinyin_candidates_stream_errors_are_chinese_and_redacted() {
+        let (_dir, c_path) = temp_config(
+            "enabled = true\nbase_url = \"http://127.0.0.1:8117/v1\"\napi_key = \"sk-test\"\n",
+        );
+        let collector = StreamCollector::new(false);
+        let request_id = unsafe {
+            chime_llm_convert_pinyin_candidates_stream(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                3,
+                std::ptr::null(),
+                c_path.as_ptr(),
+                Some(collect_callback),
+                collector.user_data(),
+            )
+        };
+        assert_ne!(request_id, 0);
+        let events = collector.wait();
+        let finals = final_events(&events);
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].status, STREAM_STATUS_ERROR);
+        assert!(finals[0].text.contains("拼音"));
+        assert!(events.iter().all(|e| e.request_id == request_id));
+
+        let (base_url, server) = mock_chat_server_status(
+            500,
+            r#"{"error":{"message":"upstream bad key sk-secret-key"}}"#,
+        );
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-secret-key\"\n"
+        ));
+        let pinyin = CString::new("nihao").expect("pinyin");
+        let collector = StreamCollector::new(false);
+        let request_id = unsafe {
+            chime_llm_convert_pinyin_candidates_stream(
+                pinyin.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                3,
+                std::ptr::null(),
+                c_path.as_ptr(),
+                Some(collect_callback),
+                collector.user_data(),
+            )
+        };
+        assert_ne!(request_id, 0);
+        let events = collector.wait();
+        let _request = server.join().expect("join");
+        let finals = final_events(&events);
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].status, STREAM_STATUS_ERROR);
+        assert!(finals[0].text.contains("AI 服务返回错误"));
+        assert!(!finals[0].text.contains("sk-secret-key"));
+    }
+
+    #[test]
+    fn convert_pinyin_candidates_stream_cancel_finalizes_once() {
+        const FIRST: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"1. 你好\"}}]}\n\n";
+        let (release_tx, release_rx) = mpsc::channel();
+        let (base_url, server) = mock_slow_sse_server(FIRST, release_rx);
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-test\"\n"
+        ));
+        let pinyin = CString::new("nihao").expect("pinyin");
+        let collector = StreamCollector::new(true);
+        let started = Instant::now();
+        let request_id = unsafe {
+            chime_llm_convert_pinyin_candidates_stream(
+                pinyin.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                3,
+                std::ptr::null(),
+                c_path.as_ptr(),
+                Some(collect_callback),
+                collector.user_data(),
+            )
+        };
+        assert_ne!(request_id, 0);
+        let events = collector.wait_for(Duration::from_millis(1_500));
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        let _request = server.join().expect("join");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "candidates cancel waited {elapsed:?}"
+        );
+        let finals = final_events(&events);
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].request_id, request_id);
+        assert_eq!(finals[0].status, STREAM_STATUS_CANCELLED);
+        assert_eq!(delta_texts(&events), vec!["1. 你好"]);
     }
 }

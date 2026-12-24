@@ -80,6 +80,8 @@ public struct ChimeResponse: Decodable, Sendable, Equatable {
     /// False while a Shuangpin composition ends with an odd incomplete key (no full pinyin yet);
     /// Full Pinyin, code-switch, and empty states are complete. Older payloads default to true.
     public let pinyin_complete: Bool
+    /// Structured fuzzy/Shuangpin/shorthand evidence from the Rust core; nil for older payloads.
+    public let ai_input: AIPinyinInputDTO?
     public let candidates: [ChimeCandidate]
     public let highlighted_index: Int
     public let page_index: Int
@@ -101,6 +103,7 @@ public struct ChimeResponse: Decodable, Sendable, Equatable {
         case preedit_text
         case pinyin_text
         case pinyin_complete
+        case ai_input
         case candidates
         case highlighted_index
         case page_index
@@ -123,6 +126,7 @@ public struct ChimeResponse: Decodable, Sendable, Equatable {
         preedit_text: String,
         pinyin_text: String = "",
         pinyin_complete: Bool = true,
+        ai_input: AIPinyinInputDTO? = nil,
         candidates: [ChimeCandidate],
         highlighted_index: Int,
         page_index: Int,
@@ -143,6 +147,7 @@ public struct ChimeResponse: Decodable, Sendable, Equatable {
         self.preedit_text = preedit_text
         self.pinyin_text = pinyin_text
         self.pinyin_complete = pinyin_complete
+        self.ai_input = ai_input
         self.candidates = candidates
         self.highlighted_index = highlighted_index
         self.page_index = page_index
@@ -166,6 +171,7 @@ public struct ChimeResponse: Decodable, Sendable, Equatable {
         self.preedit_text = try c.decode(String.self, forKey: .preedit_text)
         self.pinyin_text = try c.decodeIfPresent(String.self, forKey: .pinyin_text) ?? ""
         self.pinyin_complete = try c.decodeIfPresent(Bool.self, forKey: .pinyin_complete) ?? true
+        self.ai_input = try c.decodeIfPresent(AIPinyinInputDTO.self, forKey: .ai_input)
         self.candidates = try c.decode([ChimeCandidate].self, forKey: .candidates)
         self.highlighted_index = try c.decode(Int.self, forKey: .highlighted_index)
         self.page_index = try c.decode(Int.self, forKey: .page_index)
@@ -1798,6 +1804,7 @@ public final class ChimeEngineBridge {
         AIWholeSentenceController.shared.handleCoreResponse(
             preedit: resp.effectivePinyinText,
             rawPreedit: resp.preedit_text,
+            aiInput: resp.ai_input,
             controllerKey: controllerKey,
             client: client,
             pinyinComplete: resp.pinyin_complete

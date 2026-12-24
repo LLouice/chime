@@ -42,8 +42,9 @@ pub use chime_neural::{
     AsyncWakeCallback, VoiceLmRescueClient, VoiceLmRescueRequest, VoiceLmRescueResult,
 };
 use chime_phonetics::{
-    CodeSwitchSignal, ShuangpinScheme, canonical_syllable, char_tone_mask_for_syllable,
-    classify_code_switch, expand_shuangpin_pair, format_segmented_preedit,
+    CodeSwitchSignal, FuzzyConfig, ShuangpinScheme, canonical_syllable,
+    char_tone_mask_for_syllable, classify_code_switch, expand_shuangpin_initial,
+    expand_shuangpin_pair, format_segmented_preedit, shuangpin::shuangpin_initial_mask,
 };
 pub use chime_phonetics::{TouchKeyAlt, TouchKeyHint};
 use serde::{Deserialize, Serialize};
@@ -95,6 +96,79 @@ pub enum EngineError {
     Io(#[from] std::io::Error),
 }
 
+/// Structured Pinyin evidence derived from the active raw composition for AI conversion.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct AiPinyinInput {
+    /// Schema version (`1`).
+    pub version: u8,
+    /// Active keyboard scheme: `full`, `xiaohe`, `ziranma`, or `microsoft`.
+    pub scheme: String,
+    /// Active raw composition buffer, excluding any already-selected partial prefix.
+    pub raw: String,
+    /// Already-selected partial prefix words for this composition.
+    pub partial_prefix: String,
+    /// Canonical or best-effort full pinyin derived from `raw`.
+    pub pinyin: String,
+    /// Terminal state: `complete`, `trailing_initial`, or `trailing_incomplete`.
+    pub terminal: String,
+    /// Whether `raw` consists entirely of complete key pairs/syllables for the active scheme.
+    pub complete: bool,
+    /// Number of ASCII letters in `raw`.
+    pub pinyin_letters: u32,
+    /// Number of valid pinyin or initial-only tokens.
+    pub token_count: u32,
+    /// True when `raw` contains shorthand/initial-only tokens or abbreviation evidence.
+    pub shorthand: bool,
+    /// Number of initial-only shorthand tokens.
+    pub shorthand_tokens: u32,
+    /// True when CJK evidence coexists with English/code fragments in `raw`.
+    pub mixed: bool,
+    /// True when the composition looks like English/code rather than Chinese Pinyin.
+    pub likely_english: bool,
+    /// True when top candidate hints contain a CJK surface.
+    pub has_cjk_candidate: bool,
+    /// Enabled fuzzy Pinyin rule names.
+    pub fuzzy_enabled: Vec<String>,
+    /// Structured input tokens for LLM evidence.
+    pub tokens: Vec<AiInputToken>,
+    /// Top candidate hints for LLM evidence.
+    pub hints: Vec<AiCandidateHint>,
+}
+
+/// One structured raw/pinyin token within [`AiPinyinInput`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiInputToken {
+    /// Original raw key slice for this token.
+    pub raw: String,
+    /// Expanded pinyin or preserved raw/initial for this token.
+    pub pinyin: String,
+    /// Token kind: `pinyin`, `initial`, `code`, `english`, or `raw`.
+    pub kind: String,
+    /// True for English/code tokens.
+    pub is_english: bool,
+    /// True for shorthand/initial-only tokens.
+    pub initial_only: bool,
+}
+
+/// One top ranked candidate hint within [`AiPinyinInput`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiCandidateHint {
+    /// Candidate surface text.
+    pub text: String,
+    /// Rime candidate kind (`Exact`, `Fuzzy`, `Abbreviation`, `CodeSwitch`, ...).
+    pub kind: String,
+    /// 1-based rank in the candidate list.
+    pub rank: u8,
+    /// True when the candidate consumed the full raw buffer.
+    pub consumed_full: bool,
+    /// True when this hint came from fuzzy matching.
+    pub fuzzy: bool,
+}
+
 /// Snapshot returned synchronously (<2ms) to the Swift UI on every keystroke or navigation action.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -108,9 +182,9 @@ pub struct EngineResponse {
     /// Normalized full-pinyin text for automatic AI whole-sentence conversion.
     ///
     /// For the Full scheme this equals the formatted preedit; Shuangpin schemes best-effort
-    /// expand the current raw key buffer into full pinyin. When a partial prefix has been
-    /// selected, it is combined the same way as `preedit_text` (`partial_prefix fullpinyin`, or
-    /// the prefix only when no full pinyin remains).
+    /// expand complete key pairs and retain valid singleton initials as raw letters. When a
+    /// partial prefix has been selected, it is combined the same way as `preedit_text`
+    /// (`partial_prefix fullpinyin`, or the prefix only when no full pinyin remains).
     #[serde(default)]
     pub pinyin_text: String,
     /// Whether the active Shuangpin raw key buffer consists entirely of complete key pairs for
@@ -118,12 +192,17 @@ pub struct EngineResponse {
     ///
     /// `true` for the Full scheme, empty raw buffers, and code-switch/English raw preserved as
     /// `pinyin_text`; `false` when any Shuangpin `'`-separated segment has an odd trailing single
-    /// key (which is omitted from `pinyin_text`). `partial_prefix` never changes this flag. For an
+    /// key (retained as a singleton initial in `pinyin_text`). `partial_prefix` never changes this
+    /// flag. For an
     /// empty raw snapshot this reports `true`; other non-composition responses keep the default
     /// `false`. Older JSON payloads missing this field deserialize as `false` in Rust, while Swift
     /// falls back to `true`.
     #[serde(default)]
     pub pinyin_complete: bool,
+    /// Structured Pinyin evidence for automatic AI whole-sentence candidates (`None` when not
+    /// composing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_input: Option<AiPinyinInput>,
     /// Current page of ranked candidates for the non-activating `NSPanel`.
     pub candidates: Vec<Candidate>,
     /// Highlighted candidate index (`0..candidates.len()`) within the current page.
@@ -2302,6 +2381,7 @@ impl ChimeEngine {
                 resp.preedit_text.clear();
                 resp.pinyin_text.clear();
                 resp.pinyin_complete = true;
+                resp.ai_input = None;
                 resp.candidates.clear();
                 return resp;
             } else if !is_composing {
@@ -3732,18 +3812,20 @@ impl ChimeEngine {
         let highlighted_index = sel.saturating_sub(page_start);
 
         let segmented_raw = format_segmented_preedit(&sess.raw_buffer, self.config.scheme);
-        let (pinyin_text, pinyin_complete) = if self.config.scheme == ShuangpinScheme::Full {
-            (
-                join_partial_pinyin(&sess.partial_prefix, &segmented_raw),
-                true,
-            )
+        let ai_build = build_ai_pinyin_input(
+            &sess.raw_buffer,
+            &sess.partial_prefix,
+            self.config.scheme,
+            &self.config.fuzzy,
+            &sess.all_candidates,
+            &segmented_raw,
+        );
+        let pinyin_text = join_partial_pinyin(&sess.partial_prefix, &ai_build.pinyin);
+        let pinyin_complete = ai_build.complete;
+        let ai_input = if sess.is_composing() || !sess.raw_buffer.is_empty() {
+            Some(ai_build)
         } else {
-            let (full_pinyin, complete) =
-                full_pinyin_and_complete_for_ai(&sess.raw_buffer, self.config.scheme);
-            (
-                join_partial_pinyin(&sess.partial_prefix, &full_pinyin),
-                complete,
-            )
+            None
         };
         let preedit_text = if sess.partial_prefix.is_empty() {
             segmented_raw
@@ -3762,6 +3844,7 @@ impl ChimeEngine {
             preedit_text,
             pinyin_text,
             pinyin_complete,
+            ai_input,
             candidates: page_slice,
             highlighted_index,
             page_index,
@@ -4237,8 +4320,8 @@ fn is_cjk_hanzi(c: char) -> bool {
 ///
 /// The `Full` scheme delegates to [`format_segmented_preedit`] so it matches the visible preedit.
 /// Shuangpin schemes keep English/code raw input unchanged, split remaining input on `'`, expand
-/// each complete 2-key pair to its longest canonical syllable mapping, and omit any odd trailing
-/// single key (reported via the completeness flag). Pairs with no mapping keep their original
+/// each complete 2-key pair to its longest canonical syllable mapping, and retain valid singleton
+/// initials in the output (`ul'p` -> `shuang'p`). Pairs with no mapping keep their original
 /// characters, and output pieces are joined with `'`.
 #[must_use]
 pub fn full_pinyin_for_ai(raw: &str, scheme: ShuangpinScheme) -> String {
@@ -4249,7 +4332,7 @@ pub fn full_pinyin_for_ai(raw: &str, scheme: ShuangpinScheme) -> String {
 ///
 /// Empty raw buffers, the Full scheme, and code-switch/English raw preserved verbatim report
 /// `complete = true`. Any Shuangpin `'`-separated segment with an odd trailing single key reports
-/// `complete = false` and omits that incomplete key from the output.
+/// `complete = false` while retaining the trailing initial in the pinyin output.
 #[must_use]
 pub(crate) fn full_pinyin_and_complete_for_ai(
     raw: &str,
@@ -4261,54 +4344,557 @@ pub(crate) fn full_pinyin_and_complete_for_ai(
     if scheme == ShuangpinScheme::Full {
         return (format_segmented_preedit(raw, ShuangpinScheme::Full), true);
     }
-    // Apostrophes are Shuangpin syllable boundaries, not code-switch signals; Microsoft `;` is a
-    // valid key (`ing`) and must not trigger HardRawCode classification.
-    let classify_owned =
-        if scheme == ShuangpinScheme::Microsoft && (raw.contains('\'') || raw.contains(';')) {
-            Some(raw.replace('\'', "").replace(';', "n"))
-        } else if raw.contains('\'') {
-            Some(raw.replace('\'', ""))
-        } else {
-            None
+    let analysis = analyze_shuangpin(raw, scheme);
+    (analysis.pinyin, analysis.complete)
+}
+
+const AI_TERMINAL_COMPLETE: &str = "complete";
+const AI_TERMINAL_TRAILING_INITIAL: &str = "trailing_initial";
+const AI_TERMINAL_TRAILING_INCOMPLETE: &str = "trailing_incomplete";
+
+struct ShuangpinAnalysis {
+    pinyin: String,
+    complete: bool,
+    terminal: &'static str,
+    tokens: Vec<AiInputToken>,
+}
+
+const fn scheme_name(scheme: ShuangpinScheme) -> &'static str {
+    match scheme {
+        ShuangpinScheme::Full => "full",
+        ShuangpinScheme::Xiaohe => "xiaohe",
+        ShuangpinScheme::Ziranma => "ziranma",
+        ShuangpinScheme::Microsoft => "microsoft",
+    }
+}
+
+fn normalized_shuangpin_classify(raw: &str, scheme: ShuangpinScheme) -> std::borrow::Cow<'_, str> {
+    if scheme == ShuangpinScheme::Microsoft && (raw.contains('\'') || raw.contains(';')) {
+        std::borrow::Cow::Owned(raw.replace('\'', "").replace(';', "n"))
+    } else if raw.contains('\'') {
+        std::borrow::Cow::Owned(raw.replace('\'', ""))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
+}
+
+fn longest_shuangpin_canonical(scheme: ShuangpinScheme, c1: u8, c2: u8) -> &'static str {
+    let expanded = expand_shuangpin_pair(scheme, c1, c2);
+    let mut canonical = "";
+    for &id in &expanded {
+        let candidate = canonical_syllable(id);
+        if candidate.len() > canonical.len() {
+            canonical = candidate;
+        }
+    }
+    canonical
+}
+
+fn code_switch_tokens(raw: &str) -> Vec<AiInputToken> {
+    raw.split(|c: char| c == '\'' || c.is_whitespace())
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| {
+            let kind = if segment
+                .bytes()
+                .any(|b| b.is_ascii_uppercase() || (!b.is_ascii_alphabetic() && b != b'\''))
+            {
+                "code"
+            } else {
+                "english"
+            };
+            AiInputToken {
+                raw: segment.to_string(),
+                pinyin: segment.to_string(),
+                kind: kind.to_string(),
+                is_english: true,
+                initial_only: false,
+            }
+        })
+        .collect()
+}
+
+fn split_letters_as_initials(segment: &str) -> Vec<AiInputToken> {
+    segment
+        .chars()
+        .map(|ch| {
+            let lower = ch.to_ascii_lowercase().to_string();
+            AiInputToken {
+                raw: ch.to_string(),
+                pinyin: lower,
+                kind: "initial".to_string(),
+                is_english: false,
+                initial_only: true,
+            }
+        })
+        .collect()
+}
+
+fn is_known_english_code(raw: &str) -> bool {
+    matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "chrome"
+            | "typescript"
+            | "javascript"
+            | "script"
+            | "pdf"
+            | "sql"
+            | "http"
+            | "https"
+            | "html"
+    )
+}
+
+fn shuangpin_code_switch_result(raw: &str) -> ShuangpinAnalysis {
+    ShuangpinAnalysis {
+        pinyin: raw.to_string(),
+        complete: true,
+        terminal: AI_TERMINAL_COMPLETE,
+        tokens: code_switch_tokens(raw),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn analyze_shuangpin(raw: &str, scheme: ShuangpinScheme) -> ShuangpinAnalysis {
+    if raw.is_empty() {
+        return ShuangpinAnalysis {
+            pinyin: String::new(),
+            complete: true,
+            terminal: AI_TERMINAL_COMPLETE,
+            tokens: Vec::new(),
         };
-    let classify_input = classify_owned.as_deref().unwrap_or(raw);
-    if classify_code_switch(classify_input) != CodeSwitchSignal::AmbiguousAscii {
-        return (raw.to_string(), true);
+    }
+    let classify_input = normalized_shuangpin_classify(raw, scheme);
+    let signal = classify_code_switch(classify_input.as_ref());
+    if signal == CodeSwitchSignal::HardRawCode {
+        return shuangpin_code_switch_result(raw);
+    }
+    let lower_all = raw.to_ascii_lowercase();
+    let force_parse = raw.contains('\'')
+        || lower_all.contains('v')
+        || (scheme == ShuangpinScheme::Microsoft && raw.contains(';'));
+    if signal == CodeSwitchSignal::PhonotacticEnglish && !force_parse && is_known_english_code(raw)
+    {
+        return shuangpin_code_switch_result(raw);
     }
     let mut parts = Vec::new();
-    let mut complete = true;
-    for segment in raw.split('\'') {
+    let mut tokens = Vec::new();
+    for segment in raw.split(|c: char| c == '\'' || c.is_whitespace()) {
         if segment.is_empty() {
             continue;
         }
         if !segment.is_ascii() {
             parts.push(segment.to_string());
+            tokens.push(AiInputToken {
+                raw: segment.to_string(),
+                pinyin: segment.to_string(),
+                kind: "raw".to_string(),
+                is_english: false,
+                initial_only: false,
+            });
             continue;
         }
         let lower = segment.to_ascii_lowercase();
         let bytes = lower.as_bytes();
-        if bytes.len() % 2 == 1 {
-            complete = false;
-        }
-        let pair_count = bytes.len() / 2;
-        for pair_index in 0..pair_count {
-            let i = pair_index * 2;
-            let expanded = expand_shuangpin_pair(scheme, bytes[i], bytes[i + 1]);
-            let mut canonical = "";
-            for &id in &expanded {
-                let candidate = canonical_syllable(id);
-                if candidate.len() > canonical.len() {
-                    canonical = candidate;
+        let mask = shuangpin_initial_mask(scheme, bytes);
+        let mut i = 0;
+        while i < bytes.len() {
+            if i + 1 < bytes.len() {
+                let canonical = longest_shuangpin_canonical(scheme, bytes[i], bytes[i + 1]);
+                if !canonical.is_empty() {
+                    parts.push(canonical.to_string());
+                    tokens.push(AiInputToken {
+                        raw: segment[i..i + 2].to_string(),
+                        pinyin: canonical.to_string(),
+                        kind: "pinyin".to_string(),
+                        is_english: false,
+                        initial_only: false,
+                    });
+                    i += 2;
+                    continue;
                 }
             }
-            if canonical.is_empty() {
-                parts.push(segment[i..i + 2].to_string());
+            let key = bytes[i];
+            let is_initial = mask.get(i).copied().unwrap_or(false)
+                && !expand_shuangpin_initial(scheme, key).is_empty();
+            if is_initial {
+                let letter = lower[i..=i].to_string();
+                parts.push(letter.clone());
+                tokens.push(AiInputToken {
+                    raw: segment[i..=i].to_string(),
+                    pinyin: letter,
+                    kind: "initial".to_string(),
+                    is_english: false,
+                    initial_only: true,
+                });
             } else {
-                parts.push(canonical.to_string());
+                let piece = segment[i..=i].to_string();
+                parts.push(piece.clone());
+                tokens.push(AiInputToken {
+                    raw: piece.clone(),
+                    pinyin: piece,
+                    kind: "raw".to_string(),
+                    is_english: false,
+                    initial_only: false,
+                });
             }
+            i += 1;
         }
     }
-    (parts.join("'"), complete)
+    let fully_parsed = !tokens.is_empty()
+        && tokens
+            .iter()
+            .all(|token| token.kind == "pinyin" || token.kind == "initial");
+    if signal == CodeSwitchSignal::PhonotacticEnglish && !force_parse && !fully_parsed {
+        return shuangpin_code_switch_result(raw);
+    }
+    let (complete, terminal) = match tokens.last().map(|token| token.kind.as_str()) {
+        Some("initial") => (false, AI_TERMINAL_TRAILING_INITIAL),
+        Some("raw") => (false, AI_TERMINAL_TRAILING_INCOMPLETE),
+        _ => (true, AI_TERMINAL_COMPLETE),
+    };
+    ShuangpinAnalysis {
+        pinyin: parts.join("'"),
+        complete,
+        terminal,
+        tokens,
+    }
+}
+
+fn greedy_full_pinyin_prefix(input: &str) -> (Vec<(String, String)>, usize) {
+    let mut parts = Vec::new();
+    let mut pos = 0usize;
+    while pos < input.len() {
+        let max_end = (pos + 6).min(input.len());
+        let mut chosen = None;
+        for end in (pos + 1..=max_end).rev() {
+            let sub = &input[pos..end];
+            if chime_phonetics::is_valid_syllable(sub) || matches!(sub, "lue" | "nue") {
+                chosen = Some(end);
+                break;
+            }
+        }
+        let Some(end) = chosen else {
+            break;
+        };
+        let piece = input[pos..end].to_string();
+        parts.push((piece.clone(), piece));
+        pos = end;
+    }
+    (parts, pos)
+}
+
+fn hint_ascii_words(hints: &[AiCandidateHint]) -> Vec<String> {
+    let mut words = Vec::new();
+    for hint in hints {
+        let mut current = String::new();
+        for ch in hint.text.chars() {
+            if ch.is_ascii_alphabetic() {
+                current.push(ch);
+            } else if current.len() >= 2 {
+                words.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+        }
+        if current.len() >= 2 {
+            words.push(current);
+        }
+    }
+    words
+}
+
+fn split_full_mixed_tokens(raw: &str, hints: &[AiCandidateHint]) -> Option<Vec<AiInputToken>> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let lowercase = raw.to_ascii_lowercase();
+    let mut words = hint_ascii_words(hints);
+    words.sort_by_key(|word| std::cmp::Reverse(word.len()));
+    for word in words {
+        let word_lower = word.to_ascii_lowercase();
+        if word_lower.len() < 2
+            || word_lower.len() >= lowercase.len()
+            || !lowercase.ends_with(&word_lower)
+        {
+            continue;
+        }
+        let prefix_len = lowercase.len() - word_lower.len();
+        let (parts, consumed) = greedy_full_pinyin_prefix(&lowercase[..prefix_len]);
+        if consumed != prefix_len || parts.is_empty() {
+            continue;
+        }
+        let mut tokens: Vec<AiInputToken> = parts
+            .into_iter()
+            .map(|(_, pinyin)| AiInputToken {
+                raw: pinyin.clone(),
+                pinyin,
+                kind: "pinyin".to_string(),
+                is_english: false,
+                initial_only: false,
+            })
+            .collect();
+        let suffix = &raw[prefix_len..];
+        tokens.push(AiInputToken {
+            raw: suffix.to_string(),
+            pinyin: suffix.to_string(),
+            kind: if suffix.bytes().any(|b| b.is_ascii_uppercase()) {
+                "code"
+            } else {
+                "english"
+            }
+            .to_string(),
+            is_english: true,
+            initial_only: false,
+        });
+        return Some(tokens);
+    }
+    let (parts, consumed) = greedy_full_pinyin_prefix(&lowercase);
+    if parts.is_empty() || consumed >= lowercase.len() {
+        return None;
+    }
+    let suffix = &raw[consumed..];
+    let mut tokens: Vec<AiInputToken> = parts
+        .into_iter()
+        .map(|(_, pinyin)| AiInputToken {
+            raw: pinyin.clone(),
+            pinyin,
+            kind: "pinyin".to_string(),
+            is_english: false,
+            initial_only: false,
+        })
+        .collect();
+    tokens.push(AiInputToken {
+        raw: suffix.to_string(),
+        pinyin: suffix.to_string(),
+        kind: if suffix
+            .bytes()
+            .any(|b| b.is_ascii_uppercase() || !b.is_ascii_alphabetic())
+        {
+            "code"
+        } else {
+            "english"
+        }
+        .to_string(),
+        is_english: true,
+        initial_only: false,
+    });
+    Some(tokens)
+}
+
+fn build_full_tokens(raw: &str, segmented: &str, hints: &[AiCandidateHint]) -> Vec<AiInputToken> {
+    let hints_has_abbreviation = hints.iter().any(|hint| hint.kind == "Abbreviation");
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let trimmed = segmented.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed == raw {
+        let all_letters = raw.bytes().all(|b| b.is_ascii_alphabetic());
+        let code_like = classify_code_switch(raw) != CodeSwitchSignal::AmbiguousAscii;
+        if code_like && let Some(tokens) = split_full_mixed_tokens(raw, hints) {
+            return tokens;
+        }
+        if hints_has_abbreviation && all_letters {
+            return split_letters_as_initials(raw);
+        }
+        if code_like {
+            return code_switch_tokens(raw);
+        }
+        if raw.len() == 1 && raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return split_letters_as_initials(raw);
+        }
+    }
+    let raw_code_like = classify_code_switch(raw) != CodeSwitchSignal::AmbiguousAscii;
+    let mut tokens = Vec::new();
+    for segment in trimmed.split(|c: char| c == '\'' || c.is_whitespace()) {
+        if segment.is_empty() {
+            continue;
+        }
+        let lower = segment.to_ascii_lowercase();
+        if segment.len() == 1 && segment.bytes().all(|b| b.is_ascii_alphabetic()) {
+            tokens.push(AiInputToken {
+                raw: segment.to_string(),
+                pinyin: lower,
+                kind: "initial".to_string(),
+                is_english: false,
+                initial_only: true,
+            });
+            continue;
+        }
+        if hints_has_abbreviation
+            && segment.bytes().all(|b| b.is_ascii_alphabetic())
+            && !chime_phonetics::is_valid_syllable(&lower)
+            && !chime_phonetics::can_segment_exact(&lower)
+        {
+            tokens.extend(split_letters_as_initials(segment));
+            continue;
+        }
+        if raw_code_like
+            && segment
+                .bytes()
+                .any(|b| b.is_ascii_uppercase() || !b.is_ascii_alphabetic())
+        {
+            tokens.push(AiInputToken {
+                raw: segment.to_string(),
+                pinyin: segment.to_string(),
+                kind: "code".to_string(),
+                is_english: true,
+                initial_only: false,
+            });
+            continue;
+        }
+        tokens.push(AiInputToken {
+            raw: segment.to_string(),
+            pinyin: lower,
+            kind: "pinyin".to_string(),
+            is_english: false,
+            initial_only: false,
+        });
+    }
+    if tokens.is_empty() {
+        tokens.push(AiInputToken {
+            raw: raw.to_string(),
+            pinyin: raw.to_string(),
+            kind: "raw".to_string(),
+            is_english: false,
+            initial_only: false,
+        });
+    }
+    tokens
+}
+
+fn build_ai_hints(raw: &str, candidates: &[Candidate]) -> Vec<AiCandidateHint> {
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| {
+            candidate.kind != MatchKind::Emoji && candidate.consumed_bytes == raw.len()
+        })
+        .take(5)
+        .map(|(index, candidate)| AiCandidateHint {
+            text: candidate.text.clone(),
+            kind: format!("{:?}", candidate.kind),
+            rank: u8::try_from(index + 1).unwrap_or(u8::MAX),
+            consumed_full: true,
+            fuzzy: candidate.kind == MatchKind::Fuzzy,
+        })
+        .collect()
+}
+
+fn fuzzy_enabled_names(fuzzy: &FuzzyConfig) -> Vec<String> {
+    let mut names = Vec::new();
+    for (enabled, name) in [
+        (fuzzy.z_zh, "z_zh"),
+        (fuzzy.c_ch, "c_ch"),
+        (fuzzy.s_sh, "s_sh"),
+        (fuzzy.n_l, "n_l"),
+        (fuzzy.f_h, "f_h"),
+        (fuzzy.r_l, "r_l"),
+        (fuzzy.an_ang, "an_ang"),
+        (fuzzy.en_eng, "en_eng"),
+        (fuzzy.in_ing, "in_ing"),
+        (fuzzy.ian_iang, "ian_iang"),
+        (fuzzy.uan_uang, "uan_uang"),
+        (fuzzy.ue_ve, "ue_ve"),
+    ] {
+        if enabled {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_ai_pinyin_input(
+    raw: &str,
+    partial_prefix: &str,
+    scheme: ShuangpinScheme,
+    fuzzy: &FuzzyConfig,
+    candidates: &[Candidate],
+    segmented_raw: &str,
+) -> AiPinyinInput {
+    let hints = build_ai_hints(raw, candidates);
+    let hints_has_abbreviation = hints.iter().any(|hint| hint.kind == "Abbreviation");
+    let has_cjk_candidate = hints.iter().any(|hint| hint.text.chars().any(is_cjk_hanzi));
+    let (pinyin, complete, terminal, tokens) = if scheme == ShuangpinScheme::Full {
+        let pinyin = if raw.is_empty() {
+            String::new()
+        } else {
+            segmented_raw.to_string()
+        };
+        let tokens = build_full_tokens(raw, segmented_raw, &hints);
+        (pinyin, true, AI_TERMINAL_COMPLETE.to_string(), tokens)
+    } else {
+        let analysis = analyze_shuangpin(raw, scheme);
+        (
+            analysis.pinyin,
+            analysis.complete,
+            analysis.terminal.to_string(),
+            analysis.tokens,
+        )
+    };
+    let pinyin_letters =
+        u32::try_from(raw.bytes().filter(u8::is_ascii_alphabetic).count()).unwrap_or(u32::MAX);
+    let shorthand_tokens =
+        u32::try_from(tokens.iter().filter(|token| token.initial_only).count()).unwrap_or(u32::MAX);
+    let token_count = u32::try_from(
+        tokens
+            .iter()
+            .filter(|token| token.kind == "pinyin" || token.kind == "initial")
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    let shorthand = shorthand_tokens > 0 || hints_has_abbreviation;
+    let raw_ascii = !raw.is_empty() && raw.is_ascii();
+    let raw_code_like = if scheme == ShuangpinScheme::Full {
+        classify_code_switch(raw) != CodeSwitchSignal::AmbiguousAscii
+    } else {
+        let classify_input = normalized_shuangpin_classify(raw, scheme);
+        classify_code_switch(classify_input.as_ref()) != CodeSwitchSignal::AmbiguousAscii
+    };
+    let top_looks_english = hints
+        .first()
+        .is_some_and(|hint| hint.kind == "CodeSwitch" || hint.text == raw);
+    let parsed_shuangpin = scheme != ShuangpinScheme::Full
+        && complete
+        && token_count >= 2
+        && tokens
+            .iter()
+            .any(|token| token.kind == "pinyin" || token.kind == "initial");
+    let likely_english = raw_ascii
+        && !has_cjk_candidate
+        && !parsed_shuangpin
+        && (top_looks_english || raw_code_like);
+    let has_code_token = tokens
+        .iter()
+        .any(|token| token.is_english || token.kind == "code");
+    let raw_has_code_markers = raw.bytes().any(|b| {
+        b.is_ascii_uppercase()
+            || b.is_ascii_digit()
+            || (!b.is_ascii_alphabetic() && b != b'\'' && !b.is_ascii_whitespace())
+    });
+    let mixed = has_cjk_candidate && (has_code_token || raw_has_code_markers);
+    AiPinyinInput {
+        version: 1,
+        scheme: scheme_name(scheme).to_string(),
+        raw: raw.to_string(),
+        partial_prefix: partial_prefix.to_string(),
+        pinyin,
+        terminal,
+        complete,
+        pinyin_letters,
+        token_count,
+        shorthand,
+        shorthand_tokens,
+        mixed,
+        likely_english,
+        has_cjk_candidate,
+        fuzzy_enabled: fuzzy_enabled_names(fuzzy),
+        tokens,
+        hints,
+    }
 }
 
 /// Combines selected partial-prefix text with reconstructed full pinyin for AI conversion.

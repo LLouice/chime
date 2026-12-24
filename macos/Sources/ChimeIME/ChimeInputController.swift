@@ -52,19 +52,22 @@ public final class ChimeInputController: IMKInputController {
 
     override public func menu() -> NSMenu! {
         let key = ObjectIdentifier(self)
-        let (cfg, isEng, pendingUpdate, aiPaletteTitle): (
-            ChimeConfigDTO, Bool, ChimeReleaseManifest?, String
-        ) = MainActor.assumeIsolated {
-            let hotkey = LLMActionHotkey(
-                configValue: LLMSettingsStore.shared.config.action_hotkey
-            )
-            return (
-                ChimeEngineBridge.shared.getConfig() ?? .default,
-                ChimeEngineBridge.shared.isInlineEnglish(controllerKey: key),
-                ChimeUpdateManager.shared.availableAppUpdate,
-                hotkey.paletteMenuTitle
-            )
-        }
+        let (cfg, isEng, pendingUpdate, aiPaletteTitle, aiProfiles, activeAIProfileID):
+            (
+                ChimeConfigDTO, Bool, ChimeReleaseManifest?, String, [LLMProviderProfile], String
+            ) = MainActor.assumeIsolated {
+                let hotkey = LLMActionHotkey(
+                    configValue: LLMSettingsStore.shared.config.action_hotkey
+                )
+                return (
+                    ChimeEngineBridge.shared.getConfig() ?? .default,
+                    ChimeEngineBridge.shared.isInlineEnglish(controllerKey: key),
+                    ChimeUpdateManager.shared.availableAppUpdate,
+                    hotkey.paletteMenuTitle,
+                    LLMSettingsStore.shared.profiles,
+                    LLMSettingsStore.shared.activeProfileID
+                )
+            }
 
         let menu = NSMenu(title: "Chime")
 
@@ -156,6 +159,24 @@ public final class ChimeInputController: IMKInputController {
         aiPaletteItem.toolTip = "处理选中文本或光标所在当前句：1 转换 2 润色 3 翻译 4 摘要 5 改写"
         menu.addItem(aiPaletteItem)
 
+        if !aiProfiles.isEmpty {
+            let profilesItem = NSMenuItem(title: "AI 配置方案", action: nil, keyEquivalent: "")
+            let submenu = NSMenu(title: "AI 配置方案")
+            for profile in aiProfiles {
+                let item = NSMenuItem(
+                    title: profile.displayName,
+                    action: #selector(selectLLMProfile(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = profile.id
+                item.state = profile.id == activeAIProfileID ? .on : .off
+                submenu.addItem(item)
+            }
+            profilesItem.submenu = submenu
+            menu.addItem(profilesItem)
+        }
+
         let lastVoice = MainActor.assumeIsolated {
             ChimeVoiceController.shared.lastCompletedTranscript
         }
@@ -230,6 +251,25 @@ public final class ChimeInputController: IMKInputController {
         menu.addItem(diagItem)
 
         return menu
+    }
+
+    @objc public func selectLLMProfile(_ sender: Any?) {
+        let key = ObjectIdentifier(self)
+        let profileID = (sender as? NSMenuItem)?.representedObject as? String
+        MainActor.assumeIsolated {
+            guard let profileID else { return }
+            // Selecting the already-active profile is a no-op: keep any in-progress AI pills.
+            guard profileID != LLMSettingsStore.shared.activeProfileID else { return }
+            guard LLMSettingsStore.shared.profiles.contains(where: { $0.id == profileID }) else {
+                StatusToastPanel.shared.show(
+                    badge: "AI 配置方案不存在",
+                    caretRect: ChimeEngineBridge.shared.liveCaretOrMouseRect(for: key)
+                )
+                return
+            }
+            AIWholeSentenceController.shared.clear()
+            LLMSettingsStore.shared.selectProfile(id: profileID)
+        }
     }
 
     @objc public func toggleEnglishMode(_ sender: Any?) {
@@ -443,6 +483,7 @@ public final class ChimeInputController: IMKInputController {
 
         // Hold-to-talk offline voice dictation observes modifier changes and owns keyboard events
         // while actively recording/finishing, while keeping idle Command shortcuts zero-IPC.
+        var aiCycleConsumed = false
         let voiceConsumed: Bool = MainActor.assumeIsolated {
             if type == .flagsChanged {
                 ChimeEngineBridge.shared.ensureSlot(controllerKey: key, client: unsafeClientObj)
@@ -453,13 +494,15 @@ public final class ChimeInputController: IMKInputController {
 
             let config = LLMSettingsStore.shared.config
             let hotkey = LLMActionHotkey(configValue: config.action_hotkey)
+            let hotkeyMatches = hotkey.matches(keyCode: keyCode, flags: flags)
+            let hasMarkedPreedit = ChimeEngineBridge.shared.hadMarkedPreedit(for: key)
             let hotkeyEligible = AIActionHotkeyPolicy.shouldIntercept(
                 configLoaded: LLMSettingsStore.shared.isLoaded,
                 llmEnabled: config.enabled,
                 secureInput: secure,
                 isCommandShortcut: input.isCommandShortcut,
-                hasMarkedPreedit: ChimeEngineBridge.shared.hadMarkedPreedit(for: key),
-                matchesHotkey: hotkey.matches(keyCode: keyCode, flags: flags)
+                hasMarkedPreedit: hasMarkedPreedit,
+                matchesHotkey: hotkeyMatches
             )
 
             if ChimeVoiceController.shared.isActive {
@@ -477,7 +520,7 @@ public final class ChimeInputController: IMKInputController {
                 case .passthrough:
                     return false
                 case .openPalette:
-                    break // arming canceled; hotkey opens the palette below
+                    break  // arming canceled; hotkey opens the palette below
                 }
             } else if RewritePreviewPanel.shared.isVisible {
                 // Action hotkey while an AI preview is visible cycles/requests alternatives
@@ -522,6 +565,21 @@ public final class ChimeInputController: IMKInputController {
                 return false
             }
 
+            if AIWholeSentencePolicy.shouldConsumeActionHotkeyForCycle(
+                configLoaded: LLMSettingsStore.shared.isLoaded,
+                llmEnabled: config.enabled,
+                secureInput: secure,
+                isCommandShortcut: input.isCommandShortcut,
+                matchesHotkey: hotkeyMatches,
+                hasMarkedPreedit: hasMarkedPreedit,
+                hasSuggestions: AIWholeSentenceController.shared.hasSuggestions(for: key)
+            ), AIWholeSentenceController.shared.cycleSuggestion(delta: 1, controllerKey: key) {
+                // Mark this separately: cycling is an AI-candidate action and must keep the
+                // candidate session alive (unlike voice/palette consumption which clears it).
+                aiCycleConsumed = true
+                return true
+            }
+
             if hotkeyEligible {
                 ChimeInputController.presentAIActionPalette(
                     controllerKey: key,
@@ -532,7 +590,7 @@ public final class ChimeInputController: IMKInputController {
             return false
         }
         if voiceConsumed {
-            if type == .keyDown {
+            if type == .keyDown && !aiCycleConsumed {
                 MainActor.assumeIsolated {
                     AIWholeSentenceController.shared.clear()
                 }
@@ -723,6 +781,7 @@ public final class ChimeInputController: IMKInputController {
             AIWholeSentenceController.shared.handleCoreResponse(
                 preedit: resp.effectivePinyinText,
                 rawPreedit: resp.preedit_text,
+                aiInput: resp.ai_input,
                 controllerKey: key,
                 client: unsafeClient,
                 pinyinComplete: resp.pinyin_complete

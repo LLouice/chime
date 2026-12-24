@@ -1823,19 +1823,18 @@ fn test_full_pinyin_for_ai_matches_formatted_preedit_and_scheme_expansions() {
         ("shuang'pin".to_string(), true)
     );
 
-    // Odd trailing single keys are omitted and mark the raw buffer incomplete; complete segments
-    // still contribute their full pinyin.
+    // Odd trailing single keys are retained as raw initials and mark the raw buffer incomplete.
     assert_eq!(
         full_pinyin_and_complete_for_ai("ulb", ShuangpinScheme::Xiaohe),
-        ("shuang".to_string(), false)
+        ("shuang'b".to_string(), false)
     );
     assert_eq!(
         full_pinyin_and_complete_for_ai("ul'p", ShuangpinScheme::Xiaohe),
-        ("shuang".to_string(), false)
+        ("shuang'p".to_string(), false)
     );
     assert_eq!(
         full_pinyin_and_complete_for_ai("p'ul", ShuangpinScheme::Xiaohe),
-        ("shuang".to_string(), false)
+        ("p'shuang".to_string(), true)
     );
 
     // Code-switch/English raw is preserved verbatim and stays complete.
@@ -1916,11 +1915,11 @@ fn test_pinyin_text_partial_prefix_serialization_and_snapshot() {
     let sp_idx = 0;
     sp.sessions[sp_idx].raw_buffer = "ul'p".to_string();
     let incomplete = sp.build_snapshot(sp_idx, true, String::new());
-    assert_eq!(incomplete.pinyin_text, "shuang");
+    assert_eq!(incomplete.pinyin_text, "shuang'p");
     assert!(!incomplete.pinyin_complete);
     sp.sessions[sp_idx].partial_prefix = "双".to_string();
     let incomplete_with_prefix = sp.build_snapshot(sp_idx, true, String::new());
-    assert_eq!(incomplete_with_prefix.pinyin_text, "双 shuang");
+    assert_eq!(incomplete_with_prefix.pinyin_text, "双 shuang'p");
     assert!(!incomplete_with_prefix.pinyin_complete);
 
     let mut chrome_engine = ChimeEngine::new(sp_cfg);
@@ -1954,4 +1953,288 @@ fn test_punctuation_auto_commit_clears_pinyin_fields() {
     assert!(resp.preedit_text.is_empty());
     assert!(resp.pinyin_text.is_empty());
     assert!(resp.pinyin_complete);
+    assert!(resp.ai_input.is_none());
+}
+
+fn ai_input_for(cfg: ChimeConfig, raw: &str) -> EngineResponse {
+    let mut engine = ChimeEngine::new(cfg);
+    let sid = engine.create_session("com.test");
+    let mut resp = EngineResponse::default();
+    for b in raw.bytes() {
+        resp = engine.process_key(sid, key(b, 0), 200);
+    }
+    resp
+}
+
+#[test]
+fn test_ai_pinyin_input_full_shorthand_mixed_fuzzy_and_code() {
+    let full_cfg = ChimeConfig {
+        scheme: ShuangpinScheme::Full,
+        single_letter_shortcuts: true,
+        fuzzy: chime_phonetics::FuzzyConfig::classic(),
+        ..ChimeConfig::default()
+    };
+
+    let nhsj = ai_input_for(full_cfg.clone(), "nhsj");
+    let ai = nhsj.ai_input.as_ref().expect("nhsj ai_input");
+    assert_eq!(ai.version, 1);
+    assert_eq!(ai.scheme, "full");
+    assert_eq!(ai.raw, "nhsj");
+    assert_eq!(ai.partial_prefix, "");
+    assert_eq!(ai.terminal, "complete");
+    assert!(ai.complete);
+    assert_eq!(ai.pinyin_letters, 4);
+    assert_eq!(ai.token_count, 4);
+    assert_eq!(ai.shorthand_tokens, 4);
+    assert!(ai.shorthand);
+    assert!(!ai.likely_english);
+    assert!(ai.has_cjk_candidate);
+    assert!(ai.hints.iter().any(|h| h.kind == "Abbreviation"));
+    assert!(ai.hints.len() <= 5);
+    assert!(
+        ai.tokens
+            .iter()
+            .all(|t| t.kind == "initial" && t.initial_only)
+    );
+    assert!(ai.fuzzy_enabled.iter().any(|f| f == "z_zh"));
+    assert!(ai.fuzzy_enabled.iter().any(|f| f == "ue_ve"));
+
+    let zgr = ai_input_for(full_cfg.clone(), "zgr");
+    let ai = zgr.ai_input.as_ref().expect("zgr ai_input");
+    assert_eq!(ai.pinyin_letters, 3);
+    assert_eq!(ai.token_count, 3);
+    assert_eq!(ai.shorthand_tokens, 3);
+    assert!(ai.shorthand);
+    assert!(ai.has_cjk_candidate);
+    assert!(!ai.likely_english);
+    assert!(ai.hints.iter().any(|h| h.kind == "Abbreviation"));
+
+    let mixed_shorthand = ai_input_for(full_cfg.clone(), "nihaosj");
+    let ai = mixed_shorthand.ai_input.as_ref().expect("nihaosj ai_input");
+    assert_eq!(ai.token_count, 4);
+    assert_eq!(ai.shorthand_tokens, 2);
+    assert!(ai.shorthand);
+    assert!(ai.has_cjk_candidate);
+    assert!(!ai.likely_english);
+    assert!(!ai.mixed);
+    assert_eq!(ai.tokens.iter().filter(|t| t.kind == "pinyin").count(), 2);
+    assert_eq!(ai.tokens.iter().filter(|t| t.kind == "initial").count(), 2);
+
+    let fuzzy = ai_input_for(full_cfg.clone(), "zongguo");
+    let ai = fuzzy.ai_input.as_ref().expect("fuzzy ai_input");
+    assert!(ai.has_cjk_candidate);
+    assert!(!ai.likely_english);
+    assert!(ai.hints.iter().any(|h| h.kind == "Fuzzy" && h.fuzzy));
+    for flag in ["z_zh", "c_ch", "s_sh", "n_l", "f_h", "r_l", "an_ang"] {
+        assert!(ai.fuzzy_enabled.iter().any(|f| f == flag), "{flag}");
+    }
+
+    let code = ai_input_for(full_cfg, "chrome");
+    let ai = code.ai_input.as_ref().expect("chrome ai_input");
+    assert!(ai.likely_english);
+    assert!(!ai.has_cjk_candidate);
+    assert!(ai.complete);
+    assert_eq!(ai.terminal, "complete");
+    assert!(ai.tokens.iter().any(|t| t.is_english));
+}
+
+#[test]
+fn test_ai_pinyin_input_shuangpin_trailing_initial_partial_and_json() {
+    let sp_cfg = ChimeConfig {
+        scheme: ShuangpinScheme::Xiaohe,
+        single_letter_shortcuts: true,
+        ..ChimeConfig::default()
+    };
+    let ul_p = ai_input_for(sp_cfg.clone(), "ul'p");
+    assert_eq!(ul_p.pinyin_text, "shuang'p");
+    assert!(!ul_p.pinyin_complete);
+    let ai = ul_p.ai_input.as_ref().expect("ul'p ai_input");
+    assert_eq!(ai.scheme, "xiaohe");
+    assert_eq!(ai.pinyin, "shuang'p");
+    assert_eq!(ai.terminal, "trailing_initial");
+    assert!(!ai.complete);
+    assert!(ai.has_cjk_candidate);
+    assert!(!ai.likely_english);
+    assert_eq!(ai.token_count, 2);
+    assert_eq!(ai.shorthand_tokens, 1);
+    assert!(ai.shorthand);
+    assert_eq!(ai.tokens[0].raw, "ul");
+    assert_eq!(ai.tokens[0].pinyin, "shuang");
+    assert_eq!(ai.tokens[1].raw, "p");
+    assert!(ai.tokens[1].initial_only);
+
+    let ulb = ai_input_for(sp_cfg.clone(), "ulb");
+    assert_eq!(ulb.pinyin_text, "shuang'b");
+    assert!(!ulb.pinyin_complete);
+    let ai = ulb.ai_input.as_ref().expect("ulb ai_input");
+    assert_eq!(ai.terminal, "trailing_initial");
+    assert_eq!(ai.shorthand_tokens, 1);
+
+    let complete_pairs = ai_input_for(sp_cfg.clone(), "ul'pb");
+    assert_eq!(complete_pairs.pinyin_text, "shuang'pin");
+    assert!(complete_pairs.pinyin_complete);
+    let ai = complete_pairs.ai_input.as_ref().expect("ul'pb ai_input");
+    assert_eq!(ai.terminal, "complete");
+    assert!(ai.complete);
+    assert_eq!(ai.shorthand_tokens, 0);
+    assert!(!ai.shorthand);
+
+    let code = ai_input_for(sp_cfg, "chrome");
+    let ai = code.ai_input.as_ref().expect("shuangpin chrome ai_input");
+    assert!(ai.likely_english);
+    assert_eq!(ai.terminal, "complete");
+    assert!(ai.complete);
+    assert!(ai.tokens.iter().any(|t| t.is_english));
+
+    let mut engine = ChimeEngine::default();
+    engine.create_session("com.test");
+    let idx = 0;
+    engine.sessions[idx].partial_prefix = "今天".to_string();
+    engine.sessions[idx].raw_buffer = "women".to_string();
+    let snap = engine.build_snapshot(idx, true, String::new());
+    let ai = snap.ai_input.as_ref().expect("partial ai_input");
+    assert_eq!(ai.raw, "women");
+    assert_eq!(ai.partial_prefix, "今天");
+    assert_eq!(ai.pinyin, "wo'men");
+    assert_eq!(ai.pinyin_letters, 5);
+    assert_eq!(ai.token_count, 2);
+    assert_eq!(snap.pinyin_text, "今天 wo'men");
+
+    let json = serde_json::to_string(&ul_p).expect("serialize response");
+    assert!(json.contains("\"ai_input\""));
+    assert!(json.contains("\"trailing_initial\""));
+    let round: EngineResponse = serde_json::from_str(&json).expect("roundtrip response");
+    assert_eq!(round.ai_input, ul_p.ai_input);
+    let mut legacy_value = serde_json::to_value(&ul_p).expect("value");
+    legacy_value.as_object_mut().unwrap().remove("ai_input");
+    let legacy: EngineResponse = serde_json::from_value(legacy_value).expect("legacy response");
+    assert!(legacy.ai_input.is_none());
+    assert!(
+        !serde_json::to_string(&EngineResponse::default())
+            .expect("default json")
+            .contains("ai_input")
+    );
+}
+
+#[test]
+fn test_ai_pinyin_input_shuangpin_v_pairs_and_token_terminal_review() {
+    let sp_cfg = ChimeConfig {
+        scheme: ShuangpinScheme::Xiaohe,
+        single_letter_shortcuts: true,
+        ..ChimeConfig::default()
+    };
+    for (raw, expected_pinyin, expected_tokens) in [
+        ("vsgo", "zhong'guo", 2),
+        ("veui", "zhe'shi", 2),
+        ("ulpbvsgo", "shuang'pin'zhong'guo", 4),
+    ] {
+        let resp = ai_input_for(sp_cfg.clone(), raw);
+        assert_eq!(resp.pinyin_text, expected_pinyin, "{raw}");
+        let ai = resp.ai_input.as_ref().expect("ai_input");
+        assert_eq!(ai.pinyin, expected_pinyin, "{raw}");
+        assert_eq!(ai.token_count, expected_tokens, "{raw}");
+        assert_eq!(ai.terminal, "complete", "{raw}");
+        assert!(ai.complete, "{raw}");
+        assert!(ai.tokens.iter().all(|t| !t.is_english), "{raw}");
+    }
+
+    let ul_pl = ai_input_for(sp_cfg.clone(), "ul'pl");
+    assert_eq!(ul_pl.pinyin_text, "shuang'p'l");
+    let ai = ul_pl.ai_input.as_ref().expect("ul'pl ai_input");
+    assert!(ai.token_count >= 3);
+    assert_eq!(ai.shorthand_tokens, 2);
+    assert!(ai.shorthand);
+    assert_eq!(ai.terminal, "trailing_initial");
+    assert!(!ai.complete);
+
+    let ul_vs = ai_input_for(sp_cfg.clone(), "ul'vs");
+    assert_eq!(ul_vs.pinyin_text, "shuang'zhong");
+    let ai = ul_vs.ai_input.as_ref().expect("ul'vs ai_input");
+    assert_eq!(ai.token_count, 2);
+    assert_eq!(ai.terminal, "complete");
+    assert!(ai.complete);
+    // Even when the decoder only exposed a full-consumed CodeSwitch hint (no CJK hint), a
+    // successfully parsed complete multi-token Shuangpin input is not treated as English.
+    assert!(!ai.likely_english);
+    assert_eq!(ai.tokens[0].kind, "pinyin");
+    assert_eq!(ai.tokens[1].kind, "pinyin");
+
+    let p_ul = ai_input_for(sp_cfg.clone(), "p'ul");
+    assert_eq!(p_ul.pinyin_text, "p'shuang");
+    assert!(p_ul.pinyin_complete);
+    let ai = p_ul.ai_input.as_ref().expect("p'ul ai_input");
+    assert_eq!(ai.terminal, "complete");
+    assert!(ai.complete);
+    assert_eq!(ai.token_count, 2);
+    assert_eq!(ai.shorthand_tokens, 1);
+
+    let ul_p_ul = ai_input_for(sp_cfg.clone(), "ul'p'ul");
+    assert_eq!(ul_p_ul.pinyin_text, "shuang'p'shuang");
+    assert!(ul_p_ul.pinyin_complete);
+    let ai = ul_p_ul.ai_input.as_ref().expect("ul'p'ul ai_input");
+    assert_eq!(ai.terminal, "complete");
+    assert!(ai.complete);
+    assert_eq!(ai.token_count, 3);
+    assert_eq!(ai.shorthand_tokens, 1);
+
+    let abc = ai_input_for(sp_cfg.clone(), "abc");
+    assert_eq!(abc.pinyin_text, "a'bao");
+    assert!(abc.pinyin_complete);
+    let ai = abc.ai_input.as_ref().expect("abc ai_input");
+    assert_eq!(ai.terminal, "complete");
+    assert!(ai.complete);
+    assert_eq!(ai.tokens[0].kind, "raw");
+    assert_eq!(ai.tokens[1].kind, "pinyin");
+
+    let chrome = ai_input_for(sp_cfg, "chrome");
+    assert_eq!(chrome.pinyin_text, "chrome");
+    let ai = chrome.ai_input.as_ref().expect("chrome ai_input");
+    assert!(ai.likely_english);
+    assert_eq!(ai.token_count, 0);
+    assert_eq!(ai.terminal, "complete");
+
+    let ms_cfg = ChimeConfig {
+        scheme: ShuangpinScheme::Microsoft,
+        single_letter_shortcuts: true,
+        ..ChimeConfig::default()
+    };
+    let un_semicolon = ai_input_for(ms_cfg, "un;");
+    assert_eq!(un_semicolon.pinyin_text, "u'ning");
+    assert!(un_semicolon.pinyin_complete);
+    let ai = un_semicolon.ai_input.as_ref().expect("un; ai_input");
+    assert_eq!(ai.terminal, "complete");
+    assert!(ai.complete);
+    assert_eq!(ai.shorthand_tokens, 1);
+    assert_eq!(ai.token_count, 2);
+    assert!(!ai.likely_english);
+}
+
+#[test]
+fn test_ai_pinyin_input_full_mixed_pinyin_and_code_tokens() {
+    let full_cfg = ChimeConfig {
+        scheme: ShuangpinScheme::Full,
+        single_letter_shortcuts: true,
+        fuzzy: chime_phonetics::FuzzyConfig::classic(),
+        ..ChimeConfig::default()
+    };
+    let specified = ai_input_for(full_cfg.clone(), "nihaochrome");
+    let ai = specified.ai_input.as_ref().expect("nihaochrome ai_input");
+    assert!(ai.mixed);
+    assert!(ai.has_cjk_candidate);
+    assert!(!ai.likely_english);
+    assert_eq!(ai.token_count, 2);
+    assert_eq!(ai.tokens.len(), 3);
+    assert_eq!(ai.tokens[0].pinyin, "ni");
+    assert_eq!(ai.tokens[1].pinyin, "hao");
+    assert_eq!(ai.tokens[2].raw, "chrome");
+    assert!(ai.tokens[2].is_english);
+
+    let yong_rust = ai_input_for(full_cfg, "yongrust");
+    let ai = yong_rust.ai_input.as_ref().expect("yongrust ai_input");
+    assert!(ai.mixed);
+    assert!(ai.has_cjk_candidate);
+    assert!(!ai.likely_english);
+    assert!(ai.token_count >= 1);
+    assert_eq!(ai.tokens[0].pinyin, "yong");
+    assert!(ai.tokens.iter().any(|t| t.is_english));
 }

@@ -291,6 +291,16 @@ uint64_t chime_llm_convert_pinyin_stream_with_extra(
     ChimeLlmStreamCallback callback,
     void *user_data
 );
+uint64_t chime_llm_convert_pinyin_candidates_stream(
+    const char *pinyin,
+    const char *context,
+    const char *meta_json,
+    uint32_t max_candidates,
+    const char *extra_instruction,
+    const char *config_path,
+    ChimeLlmStreamCallback callback,
+    void *user_data
+);
 void chime_llm_cancel(uint64_t request_id);
 
 void chime_string_free(char *ptr);

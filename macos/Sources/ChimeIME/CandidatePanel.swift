@@ -214,6 +214,8 @@ public final class CandidatePanel: NSPanel {
     public var onTogglePunctuation: (() -> Void)?
     public var onToggleEnglish: (() -> Void)?
     public var onAcceptAISuggestion: (() -> Void)?
+    public var onSelectAISuggestion: ((Int) -> Void)?
+    public var onCycleAISuggestion: ((Int) -> Void)?
 
     private let backdrop = PanelBackdrop(appearance: .default)
     private let rootStack = NSStackView()
@@ -230,9 +232,28 @@ public final class CandidatePanel: NSPanel {
     private var sessionPlacedAbove: Bool?
     private var lastAnchorScreenFrame: NSRect?
 
-    private var aiSuggestionText: String?
+    private var aiSuggestions: [String] = []
+    private var aiSuggestionIndex: Int = 0
     private var lastResponse: ChimeResponse?
     private var lastCaretRect: NSRect?
+
+    private var aiSuggestionText: String? {
+        guard aiSuggestions.indices.contains(aiSuggestionIndex) else { return nil }
+        return aiSuggestions[aiSuggestionIndex]
+    }
+
+    /// Current AI candidates and selected index (read-only state for callbacks/tests).
+    public var currentAISuggestions: [String] { aiSuggestions }
+    public var currentAISuggestionIndex: Int { aiSuggestionIndex }
+
+    /// True only while the AI row is actually visible (not grid-expanded/hidden panel).
+    public var hasVisibleAISuggestion: Bool {
+        guard isVisible, !aiSuggestions.isEmpty, aiSuggestions.indices.contains(aiSuggestionIndex)
+        else {
+            return false
+        }
+        return !(lastResponse?.grid_expanded ?? false)
+    }
 
     private struct RenderedSnapshot: Equatable {
         let candidateKeys: [String]
@@ -241,7 +262,8 @@ public final class CandidatePanel: NSPanel {
         let totalPages: Int
         let gridExpanded: Bool
         let ghostText: String
-        let aiSuggestionText: String?
+        let aiSuggestions: [String]
+        let aiSuggestionIndex: Int
         let inlineEnglishMode: Bool
         let chinesePunctuation: Bool
         let candidateLayout: String
@@ -343,7 +365,7 @@ public final class CandidatePanel: NSPanel {
 
     public func update(response: ChimeResponse, caretRect: NSRect, preservePosition: Bool = false) {
         let candidates = response.candidates
-        if candidates.isEmpty && response.ghost_text.isEmpty && aiSuggestionText == nil {
+        if candidates.isEmpty && response.ghost_text.isEmpty && aiSuggestions.isEmpty {
             hide()
             return
         }
@@ -361,7 +383,8 @@ public final class CandidatePanel: NSPanel {
             totalPages: response.total_pages,
             gridExpanded: response.grid_expanded,
             ghostText: response.ghost_text,
-            aiSuggestionText: aiSuggestionText,
+            aiSuggestions: aiSuggestions,
+            aiSuggestionIndex: aiSuggestionIndex,
             inlineEnglishMode: response.inline_english_mode,
             chinesePunctuation: response.chinese_punctuation,
             candidateLayout: response.candidate_layout,
@@ -400,11 +423,17 @@ public final class CandidatePanel: NSPanel {
             buildCompactBar(response: response, fontSize: fontSize, cellHeight: lockedCellHeight)
         }
         var aiPillView: NSView?
-        if let aiSuggestionText {
+        if !response.grid_expanded, !aiSuggestions.isEmpty, let aiSuggestionText {
+            let aiMaxResultWidth = min(420, max(60, activeScreenWidth * 0.4))
+            let aiMaxRowWidth = max(260, activeScreenWidth - 48)
             let pill = buildAISuggestionPill(
                 text: aiSuggestionText,
+                index: aiSuggestionIndex,
+                count: aiSuggestions.count,
                 fontSize: fontSize,
-                cellHeight: lockedCellHeight
+                cellHeight: lockedCellHeight,
+                maxResultWidth: aiMaxResultWidth,
+                maxRowWidth: aiMaxRowWidth
             )
             aiPillView = pill
             rootStack.addArrangedSubview(pill)
@@ -487,7 +516,8 @@ public final class CandidatePanel: NSPanel {
     }
 
     public func hide() {
-        aiSuggestionText = nil
+        aiSuggestions = []
+        aiSuggestionIndex = 0
         lastResponse = nil
         lastCaretRect = nil
         sessionAnchorCaret = nil
@@ -499,25 +529,51 @@ public final class CandidatePanel: NSPanel {
         }
     }
 
-    /// Stores or clears the automatic AI whole-sentence suggestion while the panel is visible.
+    /// Stores or clears the automatic AI whole-sentence suggestions while the panel is visible.
     /// A hidden panel never holds an invisible pending suggestion; visible panels re-render from
     /// the last response without moving the locked caret anchor.
-    public func setAISuggestion(_ text: String?) {
-        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalized = (trimmed?.isEmpty ?? true) ? nil : trimmed
+    public func setAISuggestions(_ suggestions: [String]) {
+        let normalized = suggestions.compactMap { raw -> String? in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
         guard isVisible, let lastResponse else {
-            if normalized == nil {
-                aiSuggestionText = nil
+            if normalized.isEmpty {
+                aiSuggestions = []
+                aiSuggestionIndex = 0
             }
             return
         }
-        guard normalized != aiSuggestionText else { return }
-        aiSuggestionText = normalized
+        guard normalized != aiSuggestions || aiSuggestionIndex != 0 else { return }
+        aiSuggestions = normalized
+        aiSuggestionIndex = 0
         update(
             response: lastResponse,
             caretRect: lastCaretRect ?? sessionAnchorCaret ?? .zero,
             preservePosition: true
         )
+    }
+
+    /// Selects one AI candidate (e.g. arrow/hotkey cycling) while preserving panel anchor/width.
+    public func selectAISuggestion(index: Int) {
+        guard aiSuggestions.indices.contains(index), index != aiSuggestionIndex else { return }
+        aiSuggestionIndex = index
+        guard isVisible, let lastResponse else { return }
+        update(
+            response: lastResponse,
+            caretRect: lastCaretRect ?? sessionAnchorCaret ?? .zero,
+            preservePosition: true
+        )
+    }
+
+    /// Backward-compatible single-suggestion API.
+    public func setAISuggestion(_ text: String?) {
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, !trimmed.isEmpty {
+            setAISuggestions([trimmed])
+        } else {
+            setAISuggestions([])
+        }
     }
 
     /// Re-evaluates vertical placement for `preservePosition: true` refreshes. If the expanded AI
@@ -587,12 +643,16 @@ public final class CandidatePanel: NSPanel {
 
     private func buildAISuggestionPill(
         text: String,
+        index: Int,
+        count: Int,
         fontSize: CGFloat,
-        cellHeight: CGFloat
+        cellHeight: CGFloat,
+        maxResultWidth: CGFloat,
+        maxRowWidth: CGFloat
     ) -> NSView {
-        let container = ClickableActionView(hoverEnabled: true) { [weak self] in
-            self?.onAcceptAISuggestion?()
-        }
+        // The outer pill only provides hover chrome; clicks on the badge/hint/empty area are
+        // intentionally no-ops. Only the candidate text button accepts.
+        let container = ClickableActionView(hoverEnabled: true, onClick: {})
         container.wantsLayer = true
         cornerStyle.applyBadge(to: container.layer)
         container.setHoverBackgrounds(
@@ -602,42 +662,144 @@ public final class CandidatePanel: NSPanel {
         let row = NSStackView()
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 8
+        row.spacing = 6
         row.translatesAutoresizingMaskIntoConstraints = false
 
         let badge = makeTagBadge(text: "✨ AI 整句", accent: true)
-        let resultLabel = NSTextField(labelWithString: text)
-        resultLabel.font = NSFont.systemFont(
+        let resultFont = NSFont.systemFont(
             ofSize: min(15, max(12, fontSize - 1)),
             weight: .medium
         )
+        let resultLabel = NSTextField(labelWithString: text)
+        resultLabel.font = resultFont
         resultLabel.textColor = theme.primaryText
         resultLabel.lineBreakMode = .byTruncatingTail
         resultLabel.maximumNumberOfLines = 1
         resultLabel.usesSingleLineMode = true
         resultLabel.toolTip = text
-        container.toolTip = text
+        resultLabel.setAccessibilityElement(false)
         resultLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let resultWidth = resultLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 420)
-        resultWidth.priority = .defaultHigh
+        resultLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let textButton = ClickableActionView(
+            hoverEnabled: true,
+            captureChildHits: true
+        ) { [weak self] in
+            guard let self else { return }
+            if let onSelect = self.onSelectAISuggestion {
+                onSelect(self.aiSuggestionIndex)
+            } else {
+                self.onAcceptAISuggestion?()
+            }
+        }
+        textButton.toolTip = text
+        textButton.configureButtonAccessibility(label: "采用当前 AI 候选")
+        textButton.wantsLayer = true
+        cornerStyle.applyBadge(to: textButton.layer)
+        textButton.setHoverBackgrounds(normal: .clear, hover: theme.normalHoverBackground)
+
+        // Use the widest candidate's measured width (capped by screen width) so arrow/cycle
+        // updates keep the panel width stable instead of shifting horizontally.
+        let widest = aiSuggestions.reduce(CGFloat(0)) { partial, candidate in
+            let width = (candidate as NSString).size(withAttributes: [.font: resultFont]).width
+            return max(partial, width)
+        }
+        let fixedResultWidth = min(maxResultWidth, max(60, ceil(widest)))
+        textButton.addSubview(resultLabel)
+        NSLayoutConstraint.activate([
+            textButton.widthAnchor.constraint(equalToConstant: fixedResultWidth + 4),
+            textButton.heightAnchor.constraint(equalToConstant: 28),
+            resultLabel.leadingAnchor.constraint(equalTo: textButton.leadingAnchor, constant: 2),
+            resultLabel.trailingAnchor.constraint(equalTo: textButton.trailingAnchor, constant: -2),
+            resultLabel.centerYAnchor.constraint(equalTo: textButton.centerYAnchor),
+        ])
 
         let hintLabel = NSTextField(labelWithString: "Tab 采用 · 继续输入忽略")
         hintLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         hintLabel.textColor = theme.tertiaryText
+        hintLabel.lineBreakMode = .byTruncatingTail
+        hintLabel.maximumNumberOfLines = 1
+        hintLabel.usesSingleLineMode = true
+        hintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        hintLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         row.addArrangedSubview(badge)
-        row.addArrangedSubview(resultLabel)
+        row.addArrangedSubview(textButton)
+        if count > 1 {
+            let safeIndex = min(max(index, 0), count - 1)
+            row.addArrangedSubview(
+                buildAISuggestionArrowButton(title: "‹", tooltip: "上一个候选", delta: -1)
+            )
+            row.addArrangedSubview(
+                buildAISuggestionCountButton(index: safeIndex, count: count)
+            )
+            row.addArrangedSubview(
+                buildAISuggestionArrowButton(title: "›", tooltip: "下一个候选", delta: 1)
+            )
+        }
         row.addArrangedSubview(hintLabel)
 
         container.addSubview(row)
         NSLayoutConstraint.activate([
             container.heightAnchor.constraint(equalToConstant: cellHeight),
+            container.widthAnchor.constraint(lessThanOrEqualToConstant: maxRowWidth),
             row.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 4),
             row.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -4),
             row.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            resultWidth
         ])
         return container
+    }
+
+    private func buildAISuggestionArrowButton(
+        title: String,
+        tooltip: String,
+        delta: Int
+    ) -> NSView {
+        let btn = ClickableActionView(hoverEnabled: true, captureChildHits: true) { [weak self] in
+            self?.onCycleAISuggestion?(delta)
+        }
+        btn.toolTip = tooltip
+        btn.configureButtonAccessibility(label: tooltip)
+        btn.wantsLayer = true
+        cornerStyle.applyBadge(to: btn.layer)
+        btn.setHoverBackgrounds(normal: .clear, hover: theme.normalHoverBackground)
+        let label = NSTextField(labelWithString: title)
+        label.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        label.textColor = theme.accentColor
+        label.alignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        btn.addSubview(label)
+        NSLayoutConstraint.activate([
+            btn.widthAnchor.constraint(greaterThanOrEqualToConstant: 28),
+            btn.heightAnchor.constraint(equalToConstant: 28),
+            label.centerXAnchor.constraint(equalTo: btn.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: btn.centerYAnchor),
+        ])
+        return btn
+    }
+
+    private func buildAISuggestionCountButton(index: Int, count: Int) -> NSView {
+        let btn = ClickableActionView(hoverEnabled: true, captureChildHits: true) { [weak self] in
+            self?.onCycleAISuggestion?(1)
+        }
+        btn.toolTip = "切换候选"
+        btn.configureButtonAccessibility(label: "候选 \(index + 1)/\(count)")
+        btn.wantsLayer = true
+        cornerStyle.applyBadge(to: btn.layer)
+        btn.setHoverBackgrounds(normal: .clear, hover: theme.normalHoverBackground)
+        let label = NSTextField(labelWithString: "\(index + 1)/\(count)")
+        label.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        label.textColor = theme.secondaryText
+        label.alignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        btn.addSubview(label)
+        NSLayoutConstraint.activate([
+            btn.widthAnchor.constraint(greaterThanOrEqualToConstant: 28),
+            btn.heightAnchor.constraint(equalToConstant: 28),
+            label.centerXAnchor.constraint(equalTo: btn.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: btn.centerYAnchor),
+        ])
+        return btn
     }
 
     // MARK: - 1. Ghost Completion Pill (`一路 Tab`)
@@ -1228,13 +1390,19 @@ private final class ClickableCandidateView: NSView {
 @MainActor
 private final class ClickableActionView: NSView {
     private let hoverEnabled: Bool
+    private let captureChildHits: Bool
     private let onClick: () -> Void
     private var normalBackground: NSColor?
     private var hoverBackground: NSColor?
     private var isHovered = false
 
-    init(hoverEnabled: Bool = false, onClick: @escaping () -> Void) {
+    init(
+        hoverEnabled: Bool = false,
+        captureChildHits: Bool = false,
+        onClick: @escaping () -> Void
+    ) {
         self.hoverEnabled = hoverEnabled
+        self.captureChildHits = captureChildHits
         self.onClick = onClick
         super.init(frame: .zero)
         self.translatesAutoresizingMaskIntoConstraints = false
@@ -1243,6 +1411,28 @@ private final class ClickableActionView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    /// Interactive buttons must win hit-testing even when their NSTextField label is under the
+    /// cursor; otherwise real clicks on the text/arrow glyph never reach `mouseDown`.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard captureChildHits else { return super.hitTest(point) }
+        if let superview {
+            let local = convert(point, from: superview)
+            return bounds.contains(local) ? self : nil
+        }
+        return bounds.contains(point) ? self : nil
+    }
+
+    func configureButtonAccessibility(label: String) {
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(label)
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick()
+        return true
     }
 
     /// Uses explicit theme colors for hover so leaving the pill restores its normal appearance
