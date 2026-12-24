@@ -183,7 +183,7 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
   - Core：`EngineResponse.ai_input: Option<AiPinyinInput>`，含 raw/scheme/partial_prefix/pinyin/terminal/complete/pinyin_letters/token_count/shorthand/shorthand_tokens/mixed/likely_english/has_cjk_candidate/fuzzy_enabled/tokens/hints；Full 简拼/混合简拼 token、双拼 mask/单键声母/trailing_initial、`v`/键面簇修复、模糊 hints、英文/code 保留、双拼 likely_english 降误报；旧 `pinyin_text/pinyin_complete` 保留。
   - LLM/FFI：`PINYIN_CANDIDATES_SYSTEM_PROMPT` + `convert_pinyin_candidates_stream_with_cancel`（line-first lenient parser，编号/围栏/引号/JSON array|object、去重、cap3、500 字符、空 JSON→Empty、时间/比例数字前缀保护；候选请求最小 max_tokens 1024 以防 reasoning 吃掉输出）；新 ABI `chime_llm_convert_pinyin_candidates_stream` final `{"candidates":[...]}`，取消/final-once/runtime key/错误脱敏复用；旧 convert 路径不变。
   - Swift：`AIPinyinInputDTO`/`ChimeResponse.ai_input`；structured policy（全拼普通 min_chars+token>=2；简拼/纯声母 letters>=3+token>=2；trailing_initial +150ms；trailing_incomplete/likely_english/无 CJK/单字母抑制；mixed 放行）；`AIWholeSentenceController` 多候选 tracker/cycle/select/accept，点击/动作热键切换（修复 cycle 被 voiceConsumed clear 的真机 bug）；`CandidatePanel` 单行当前候选 + `‹ 1/N ›`（28pt 热区、无障碍 role/label/press、仅候选文本点击采纳、箭头/计数独立、宽度按屏宽限幅、网格展开隐藏保留状态）；输入法菜单加 `AI 配置方案` 子菜单；配置异步加载期间 6s 重试，避免首次按键丢 AI。
-  - Keychain 非阻塞：`SecurityKeychainBackend` 查询加 `kSecUseAuthenticationUIFail`，Keychain 锁定时走明文 fallback/可恢复错误而不弹 SecurityAgent；真实迁移在新的 M2d 账号上无提示完成（llm.toml 335 bytes 0600 `api_key=""` + `keychain_account=8D8E2666-…`；llm_profiles.json 383 bytes 0600；旧配置/备份保留）。
+  - Keychain：`SecurityKeychainBackend` 查询加 `kSecUseAuthenticationUIFail`（注意：该选项对 legacy login keychain 的解锁/ACL 弹窗并不总生效；同二进制创建的新 item 可无提示读取，ad-hoc 重建后旧 item 仍可能触发 SecurityAgent，应优先用解锁后的 Keychain 或临时明文 fallback）；真实迁移在新的 M2d 账号上无提示完成（llm.toml 335 bytes 0600 `api_key=""` + `keychain_account=8D8E2666-…`；llm_profiles.json 383 bytes 0600；旧配置/备份保留）。
 - 双盲 review（正确性 + 产品 UX + 测试 worker）修复：双拼 v/簇误判英文、Full 混代码触发、空 JSON fallback、双拼 terminal 错误、网格/隐藏热键吞键、数字前缀误剥、点击误采纳/无障碍/热区、当前 profile 菜单重选清候选、混合/上下文/fallback 等；测试总览 core 60 / chime-llm 27 / FFI llm 26 / Swift 179（0 failures），clippy/fmt/check、swift build、release bundle 构建通过。
 - 真机 demo（TextEdit + 真实 endpoint + OCR/AX，未打印 key）：
   - 全拼简拼/纯声母 `nhsj`：候选栏保留 Rime 候选，AI 行 `1/3`；动作热键 `Option+Return` 循环 `1/3 → 2/3 → 3/3`（候选文本变化）、`Tab` 采用当前并单次上屏、`Cmd+Z` 撤销回空；最终构建上首次输入即出现 `1/3`，无 SecurityAgent 提示。
@@ -191,7 +191,8 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
   - 混拼简拼 `nihaosj`：AI 候选 `你好，世界！`（1/3）；混合代码 `nihaochrome`：AI 候选 `你好 Chrome`（1/3）。
   - 小鹤双拼（临时 config `scheme=xiaohe` 后恢复）：`vsgo` → Rime 中国，AI 候选 `中国是一个历史悠久的国家。`（1/3，Tab 采用可用）。
   - 物理 Keychain 重新迁移（新 profile 账号 `8D8E2666-…`）无提示完成；保留回滚证据备份 `llm-pre-m2c-20261224-112721.toml`、`llm-m2c-keychain-20261224-122825.toml`、`config-pre-m2d-20261224-122129.toml`（临时 demo backups 已清理）。
-- 已知边界：上述模糊/多候选/混合 demo 已在本机真机跑通；多候选仅由单次请求生成最多 3 条，真实模型偶尔输出不足 3 条或重复（已解析去重）；显式“换一批”/provider 多模型对比仍属后续；小鹤 demo 依赖临时切 scheme；ad-hoc 重建后旧 Keychain item ACL 可能提示（现用 `kSecUseAuthenticationUIFail` 避免阻塞，失败时回退明文）；待跨宿主/暗色/窄屏真机回归。
+- 已知边界：上述模糊/多候选/混合 demo 已在本机真机跑通；多候选仅由单次请求生成最多 3 条，真实模型偶尔输出不足 3 条或重复（已解析去重）；显式“换一批”/provider 多模型对比仍属后续；小鹤 demo 依赖临时切 scheme；ad-hoc 重建后旧 Keychain item ACL 可能提示（`kSecUseAuthenticationUIFail` 对 legacy login keychain 解锁/ACL 弹窗不总生效；同二进制新 item/明文回退可用）；待跨宿主/暗色/窄屏真机回归。
+- 待确认/后续清理：本轮多次 fresh migration 在同一 Keychain service `app.tyrchen.inputmethod.Chime.llm` 下留下了历史 account（已见 E2314DA9…、052F2769…、DC918119…、07A48470… 等，最终生效 `8D8E2666-…`）；无害但 Keychain Access 可见重复项。待 Keychain 解锁后清理旧 account（不要在锁定时执行以免再弹 SecurityAgent）：`security delete-generic-password -s app.tyrchen.inputmethod.Chime.llm -a <旧 account>`。
 
 ## 后续待办
 
