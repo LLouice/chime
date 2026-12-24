@@ -89,6 +89,12 @@ enum AIWholeSentencePolicy {
         let minChars = Int(config.auto_pinyin_min_chars)
         let normalOK = letters >= minChars && tokens >= 2
         if normalOK { return true }
+        // Adjacent transposed letters (`womne` -> `women`, `nhiao` -> `nihao`) appear as the
+        // top TypoCorrected hint only when the normal decoder actually corrected the reading.
+        // Require >=5 letters + 2 tokens so short exact/English look-alikes (`wifi`, `name`) do
+        // not bypass min_chars; Rime's own bar still handles short typos.
+        let typoOK = hasTypoCorrectedEvidence(input) && letters >= 5 && tokens >= 2
+        if typoOK { return true }
         // Full mixed pinyin + English/code (e.g. `nihaochrome`): core tokenization may yield
         // token_count=0/single token, but the CJK evidence + mixed flag is enough once the
         // minimum letter threshold is met. Pure code/English stays suppressed by the earlier
@@ -111,6 +117,14 @@ enum AIWholeSentencePolicy {
                 }
             }
         }
+    }
+
+    /// True when the top (rank-1) normal-decoder reading is a typo-corrected recovery.
+    /// Secondary TypoCorrected hints (e.g., `nihao` exact top + `你还` typo rank2) must not relax
+    /// the normal min-chars gate.
+    static func hasTypoCorrectedEvidence(_ input: AIPinyinInputDTO) -> Bool {
+        guard let top = input.hints.first else { return false }
+        return top.kind.caseInsensitiveCompare("TypoCorrected") == .orderedSame
     }
 
     static func debounceDelayMs(input: AIPinyinInputDTO?, config: LLMConfigDTO) -> UInt32 {

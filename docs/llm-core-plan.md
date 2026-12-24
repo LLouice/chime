@@ -194,10 +194,27 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - 已知边界：上述模糊/多候选/混合 demo 已在本机真机跑通；多候选仅由单次请求生成最多 3 条，真实模型偶尔输出不足 3 条或重复（已解析去重）；显式“换一批”/provider 多模型对比仍属后续；小鹤 demo 依赖临时切 scheme；ad-hoc 重建后旧 Keychain item ACL 可能提示（`kSecUseAuthenticationUIFail` 对 legacy login keychain 解锁/ACL 弹窗不总生效；同二进制新 item/明文回退可用）；待跨宿主/暗色/窄屏真机回归。
 - 待确认/后续清理：本轮多次 fresh migration 在同一 Keychain service `app.tyrchen.inputmethod.Chime.llm` 下留下了历史 account（已见 E2314DA9…、052F2769…、DC918119…、07A48470… 等，最终生效 `8D8E2666-…`）；无害但 Keychain Access 可见重复项。待 Keychain 解锁后清理旧 account（不要在锁定时执行以免再弹 SecurityAgent）：`security delete-generic-password -s app.tyrchen.inputmethod.Chime.llm -a <旧 account>`。
 
+## M2e 实施结果（2026-12-24，observed；真机 demo 已执行）
+
+- Core/decoder：Full 保留既有单音节 swap/neighbor/repeat，新增 `rescue_full_transposition_candidates`：
+  单字母相邻 swap 探测（去撇号探测但 `consumed_bytes` 保留原 raw 长度）、独立 DP segmenter（允许每 token 一个本地 typo、支持 `lue/nue`、不依赖 UI `format_segmented_preedit` 的 code-switch early return、裸 `m/n/ng` 仅整串生效）、3+ 段 lexicon 短语 DP、UserStore 个性化 delta + 只补缺不覆盖已有候选。
+- 双拼：新增 pair-swap TypoCorrected 边（`lu`→`ul` 双、`lupb` 双拼；微软 `;x` 支持 `;`）；对 swapped pair 后紧跟单键尾声母（`inh`→你好）局部补 trailing-initial 边，不改变常规 `shuangpin_initial_mask`（避免现有 omitted-final 测试回归）；populate 单字 typo 过滤改为 scheme-aware，Shuangpin 不再误伤罕见单字（`;x`→兴）。
+- AI：`build_ai_pinyin_input` 在顶层 hint 为 TypoCorrected 时用相同相邻 swap 探测并校验 lexicon surface，修正 Full `pinyin`/`tokens`（`womne`→`wo'men`）与 Shuangpin metadata（`lu'pb`→`shuang'pin`，token raw 保持原键 `lu`/`pb`），消除 LLM 元数据自相矛盾；candidates prompt 明确 rank-1 TypoCorrected 覆盖仍显示 pre-swap 键的 `meta.pinyin/meta.tokens`；Swift `hasTypoCorrectedEvidence` 只看 top hint，typoOK 要求 letters>=5 && tokens>=2（避免 `nihao`、`wifi`、`name` 误触发）。
+- 双盲 review（Rust + 产品 UX）后修复：3+ 词段 DP、双拼 pair-swap+trailing initial、微软 `;`、撇号输入、`lue/nue`、独立 segmenter、UserStore 合并、top-hint/英文误触发、Shuangpin metadata 冲突。
+- 验证：decoder 25 / core 60 / llm 27 / ffi-llm 26 / Swift 180 全绿；clippy（decoder/phonetics/core/llm/ffi `-D warnings`）、`cargo +nightly fmt --all --check`、release bundle 构建通过。
+- 真机 demo（TextEdit + 真实 endpoint + AX，未打印 key；Config 全程 `scheme=full`，临时小鹤验证后已恢复）：
+  - `womne`：Rime 候选 `1. 我们`；AI 行 `1/3 我们。`；`Option+Return` 轮播到 `2/3 我闷。`；`Tab` 采用上屏 `我闷。`；`Cmd+Z` 撤销。
+  - `nhiao`（preedit 显示 `nh'iao`）：Rime `1. 你好` + AI 行 `1/3 你好。`；撇号输入 `nh'iao`/`nhi'ao` CLI 亦恢复 `你好` TypoCorrected。
+  - 小鹤双拼（临时 `scheme=xiaohe` 后恢复）：`lupb` 真机显示原始 pair 读音候选（卢频/陆平），双拼 pair-swap 候选在核心 probe 中为 `双拼` TypoCorrected 但被完整词典精确/模糊同音排序压到后面；小鹤/微软 `lu`→双、`inh`→你好、`;x`→兴 由单元/CLI 验证。
+  - 真实 endpoint probe：`womne` 的完整 meta + 修正 pinyin `wo'men` 3/3 成功返回候选；`nh'iao`/`womne` 真机 `ai_input` 顶层 hint 均为 TypoCorrected，`pinyin_text` 已修正。
+- 已知边界：双拼精确/模糊同音词可压过 pair-swap（`lupb` 完整词典下 top hint 非 TypoCorrected，AI typoOK 不触发）；跨音节 rescue 每次只探测一个相邻 swap（其余本地 swap 可由 DP 吸收）；`jintiawnomne` 等跨音节+本地组合已覆盖但多个跨音节 swap 未覆盖。
+- 待确认/后续清理：本轮多次 fresh migration 在 Keychain service `app.tyrchen.inputmethod.Chime.llm` 留下历史 account（E2314DA9…、052F2769…、DC918119…、07A48470…、40FCD323…、8D8E2666…、906929FF…、33E77D76… 等，最终生效 `B1B477D7-40B7-4A49-BC81-9D72FD2C4AC1`）；无害，解锁 Keychain 后用 `security delete-generic-password -s app.tyrchen.inputmethod.Chime.llm -a <旧 account>` 清理，勿删当前 account。
+
 ## 后续待办
 
 - 真机已补测 M1a/M1b/M2a/M2b1/M2d 主交互（Option+Return 胶囊/流式预览/备选循环/Enter 替换/Cmd+Z/Esc；`nihaoshijie` 自动整句 Tab；`nhsj` 多候选 `1/3→3/3` 切换/Tab/撤销；模糊 `zongguo`、混拼 `nihaosj`、混代码 `nihaochrome`、小鹤 `vsgo`）；仍待补测：M2a diff 颜色视觉、设置页多方案 Picker/复制/删除确认/名称编辑/损坏恢复、跨宿主（Chrome/Notes/Terminal）与暗色/窄屏视觉。
 - M2 补真实认证宿主回归与性能优化。
 - M2 引入润色风格/解释模式、个人记忆、增量转换与更多识别能力；语音/多宿主深度打磨。
 - 引入更多识别/上下文能力，持续对标 UnimeType 产品特性。
-- M2d 后续：真实模型多候选质量评估/显式换一批、跨宿主/暗色/窄屏/双拼多方案真机回归、Keychain 全应用 ACL/自动更新权限策略。
+- M2d/M2e 后续：真实模型多候选质量评估/显式换一批、跨宿主/暗色/窄屏/双拼多方案真机回归、Keychain 全应用 ACL/自动更新权限策略；Shuangpin 同音歧义时评估是否扩大 TypoCorrected hint 选择（需避免 `nihao` 误触发）。
+- M3a 下一步（用户已确认优先做完 M2e 后推进）：真机宿主矩阵（Terminal/Notes/Safari/Chrome/VS Code/微信/飞书）+ 性能门禁（普通按键延迟、AI p50/p95、空响应率）+ 结构化 AI 诊断日志/脱敏导出 + Developer ID/公证与 Keychain 残留清理/回滚文档；随后 M3b UI 轮询与 M4 增量转换/个人记忆。

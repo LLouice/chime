@@ -2029,6 +2029,28 @@ fn test_ai_pinyin_input_full_shorthand_mixed_fuzzy_and_code() {
         assert!(ai.fuzzy_enabled.iter().any(|f| f == flag), "{flag}");
     }
 
+    for (raw, expected, expected_pinyin) in [
+        ("womne", "我们", "wo'men"),
+        ("nhiao", "你好", "ni'hao"),
+        ("shijei", "世界", "shi'jie"),
+    ] {
+        let typo = ai_input_for(full_cfg.clone(), raw);
+        let ai = typo.ai_input.as_ref().expect("typo ai_input");
+        assert_eq!(ai.pinyin, expected_pinyin, "{raw}");
+        assert_eq!(typo.pinyin_text, expected_pinyin, "{raw}");
+        assert!(ai.has_cjk_candidate, "{raw}");
+        assert!(!ai.likely_english, "{raw}");
+        assert!(ai.pinyin_letters >= 4, "{raw}");
+        assert!(ai.token_count >= 2, "{raw}");
+        assert!(
+            ai.hints
+                .iter()
+                .any(|h| h.kind == "TypoCorrected" && h.text == expected),
+            "{raw}: {:?}",
+            ai.hints
+        );
+    }
+
     let code = ai_input_for(full_cfg, "chrome");
     let ai = code.ai_input.as_ref().expect("chrome ai_input");
     assert!(ai.likely_english);
@@ -2137,6 +2159,29 @@ fn test_ai_pinyin_input_shuangpin_v_pairs_and_token_terminal_review() {
         assert!(ai.complete, "{raw}");
         assert!(ai.tokens.iter().all(|t| !t.is_english), "{raw}");
     }
+
+    let typo_pair = ai_input_for(sp_cfg.clone(), "lu'pb");
+    let ai = typo_pair
+        .ai_input
+        .as_ref()
+        .expect("shuangpin typo ai_input");
+    assert_eq!(ai.pinyin, "shuang'pin");
+    assert_eq!(typo_pair.pinyin_text, "shuang'pin");
+    assert_eq!(ai.tokens[0].raw, "lu");
+    assert_eq!(ai.tokens[0].pinyin, "shuang");
+    assert_eq!(ai.tokens[1].raw, "pb");
+    assert_eq!(ai.tokens[1].pinyin, "pin");
+    assert!(ai.has_cjk_candidate);
+    assert!(!ai.likely_english);
+    assert!(ai.pinyin_letters >= 4);
+    assert!(ai.token_count >= 2);
+    assert!(
+        ai.hints
+            .iter()
+            .any(|h| h.kind == "TypoCorrected" && h.text == "双拼"),
+        "{:?}",
+        ai.hints
+    );
 
     let ul_pl = ai_input_for(sp_cfg.clone(), "ul'pl");
     assert_eq!(ul_pl.pinyin_text, "shuang'p'l");

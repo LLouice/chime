@@ -113,6 +113,11 @@ Rules:
      > raw keys.
 - For Shuangpin, do not interpret raw keys as full Pinyin; use meta.pinyin, meta.tokens, \
      meta.hints, and meta.scheme.
+- If candidate hints have kind \"TypoCorrected\" (adjacent swapped, repeated, or nearby keys), \
+     treat them as strong evidence of the intended reading and correct the transposed letters; \
+     when the rank-1 hint is TypoCorrected, prefer its reading over conflicting \
+     meta.pinyin/meta.tokens that still show the pre-swap keys; never copy the mistyped letter \
+     order into the output.
 - Output only the converted Chinese candidates.";
 
 /// Errors returned by config loading, validation, HTTP calls, or response parsing.
@@ -2663,6 +2668,7 @@ mod tests {
         assert!(PINYIN_CANDIDATES_SYSTEM_PROMPT.contains("Preserve English"));
         assert!(PINYIN_CANDIDATES_SYSTEM_PROMPT.contains("Shuangpin"));
         assert!(PINYIN_CANDIDATES_SYSTEM_PROMPT.contains("metadata JSON"));
+        assert!(PINYIN_CANDIDATES_SYSTEM_PROMPT.contains("TypoCorrected"));
 
         let capped = build_pinyin_candidates_messages("nihao", None, Some("{broken"), 9, None)
             .expect("capped");

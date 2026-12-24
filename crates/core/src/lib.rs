@@ -3819,6 +3819,7 @@ impl ChimeEngine {
             &self.config.fuzzy,
             &sess.all_candidates,
             &segmented_raw,
+            &self.lexicon,
         );
         let pinyin_text = join_partial_pinyin(&sess.partial_prefix, &ai_build.pinyin);
         let pinyin_complete = ai_build.complete;
@@ -4806,6 +4807,140 @@ fn fuzzy_enabled_names(fuzzy: &FuzzyConfig) -> Vec<String> {
     names
 }
 
+/// Corrects Full-Pinyin metadata when the top hint is a transposition recovery.
+///
+/// The LLM sees `meta.pinyin`, `meta.tokens`, and `meta.hints` together. Leaving the swapped
+/// spelling in `pinyin`/`tokens` while the top hint is `TypoCorrected` makes the evidence
+/// self-contradictory (especially for Shuangpin), so probe one adjacent swap and accept the
+/// corrected reading only when its lexicon lookup actually matches the hint surface.
+fn corrected_full_typo_input(
+    raw: &str,
+    hint_text: &str,
+    fuzzy: &FuzzyConfig,
+    lexicon: &Lexicon,
+) -> Option<(String, Vec<AiInputToken>)> {
+    let key_bytes: Vec<u8> = raw
+        .bytes()
+        .filter(|&b| b != b'\'' && !b.is_ascii_whitespace())
+        .collect();
+    if !(2..=24).contains(&key_bytes.len()) || !key_bytes.iter().all(u8::is_ascii_lowercase) {
+        return None;
+    }
+    for i in 0..key_bytes.len().saturating_sub(1) {
+        if key_bytes[i] == key_bytes[i + 1] {
+            continue;
+        }
+        let mut swapped = key_bytes.clone();
+        swapped.swap(i, i + 1);
+        let Ok(swapped) = String::from_utf8(swapped) else {
+            continue;
+        };
+        let corrected_pinyin = format_segmented_preedit(&swapped, ShuangpinScheme::Full);
+        let mut ids = Vec::new();
+        let mut ok = true;
+        for token in corrected_pinyin.split('\'') {
+            if token.is_empty() {
+                continue;
+            }
+            let Some(id) = fuzzy.lookup_exact(token) else {
+                ok = false;
+                break;
+            };
+            ids.push(id);
+        }
+        if ok
+            && !ids.is_empty()
+            && lexicon
+                .lookup_exact(&ids)
+                .iter()
+                .any(|entry| entry.surface == hint_text)
+        {
+            let tokens = build_full_tokens(raw, &corrected_pinyin, &[]);
+            return Some((corrected_pinyin, tokens));
+        }
+    }
+    None
+}
+
+/// Corrects Shuangpin metadata when the top hint is a pair-transposition recovery.
+///
+/// Keeps `raw` as the user's keys, but aligns each corrected token's `raw` slice back to the
+/// original key span while replacing its `pinyin` (`lu'pb` -> `lu→shuang`, `pb→pin`, pinyin
+/// `shuang'pin`), matching the top `TypoCorrected` hint for the LLM.
+fn corrected_shuangpin_typo_input(
+    raw: &str,
+    scheme: ShuangpinScheme,
+    fuzzy: &FuzzyConfig,
+    hint_text: &str,
+    lexicon: &Lexicon,
+) -> Option<ShuangpinAnalysis> {
+    let lower = raw.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    if !(2..=24).contains(&bytes.len()) {
+        return None;
+    }
+    let is_key =
+        |b: u8| b.is_ascii_lowercase() || (scheme == ShuangpinScheme::Microsoft && b == b';');
+    for i in 0..bytes.len().saturating_sub(1) {
+        if !is_key(bytes[i]) || !is_key(bytes[i + 1]) || bytes[i] == bytes[i + 1] {
+            continue;
+        }
+        let mut swapped = bytes.to_vec();
+        swapped.swap(i, i + 1);
+        let Ok(swapped) = String::from_utf8(swapped) else {
+            continue;
+        };
+        let mut corrected = analyze_shuangpin(&swapped, scheme);
+        let mut ids = Vec::new();
+        let mut ok = true;
+        for token in &corrected.tokens {
+            if token.kind == "pinyin" || token.kind == "initial" {
+                let Some(id) = fuzzy.lookup_exact(&token.pinyin) else {
+                    ok = false;
+                    break;
+                };
+                ids.push(id);
+            } else if token.kind == "raw" {
+                ok = false;
+                break;
+            }
+        }
+        if ok
+            && !ids.is_empty()
+            && lexicon
+                .lookup_exact(&ids)
+                .iter()
+                .any(|entry| entry.surface == hint_text)
+        {
+            align_typo_token_raws(raw, &mut corrected.tokens);
+            return Some(corrected);
+        }
+    }
+    None
+}
+
+/// Reattaches original raw key slices to corrected Shuangpin tokens.
+fn align_typo_token_raws(raw: &str, tokens: &mut [AiInputToken]) {
+    let original_keys: Vec<u8> = raw
+        .bytes()
+        .filter(|&b| b != b'\'' && !b.is_ascii_whitespace())
+        .collect();
+    let mut cursor = 0usize;
+    for token in tokens {
+        let key_len = token
+            .raw
+            .bytes()
+            .filter(|&b| b != b'\'' && !b.is_ascii_whitespace())
+            .count();
+        if let Some(slice) = original_keys.get(cursor..cursor + key_len)
+            && let Ok(text) = std::str::from_utf8(slice)
+        {
+            token.raw = text.to_string();
+        }
+        cursor += key_len;
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn build_ai_pinyin_input(
     raw: &str,
@@ -4814,26 +4949,55 @@ fn build_ai_pinyin_input(
     fuzzy: &FuzzyConfig,
     candidates: &[Candidate],
     segmented_raw: &str,
+    lexicon: &Lexicon,
 ) -> AiPinyinInput {
     let hints = build_ai_hints(raw, candidates);
     let hints_has_abbreviation = hints.iter().any(|hint| hint.kind == "Abbreviation");
     let has_cjk_candidate = hints.iter().any(|hint| hint.text.chars().any(is_cjk_hanzi));
+    let top_typo_hint = hints
+        .first()
+        .filter(|hint| hint.kind == "TypoCorrected")
+        .map(|hint| hint.text.as_str());
     let (pinyin, complete, terminal, tokens) = if scheme == ShuangpinScheme::Full {
-        let pinyin = if raw.is_empty() {
+        let base_pinyin = if raw.is_empty() {
             String::new()
         } else {
             segmented_raw.to_string()
         };
-        let tokens = build_full_tokens(raw, segmented_raw, &hints);
-        (pinyin, true, AI_TERMINAL_COMPLETE.to_string(), tokens)
+        if let Some(hint) = top_typo_hint
+            && let Some((corrected_pinyin, corrected_tokens)) =
+                corrected_full_typo_input(raw, hint, fuzzy, lexicon)
+        {
+            (
+                corrected_pinyin,
+                true,
+                AI_TERMINAL_COMPLETE.to_string(),
+                corrected_tokens,
+            )
+        } else {
+            let tokens = build_full_tokens(raw, segmented_raw, &hints);
+            (base_pinyin, true, AI_TERMINAL_COMPLETE.to_string(), tokens)
+        }
     } else {
         let analysis = analyze_shuangpin(raw, scheme);
-        (
-            analysis.pinyin,
-            analysis.complete,
-            analysis.terminal.to_string(),
-            analysis.tokens,
-        )
+        if let Some(hint) = top_typo_hint
+            && let Some(corrected) =
+                corrected_shuangpin_typo_input(raw, scheme, fuzzy, hint, lexicon)
+        {
+            (
+                corrected.pinyin,
+                corrected.complete,
+                corrected.terminal.to_string(),
+                corrected.tokens,
+            )
+        } else {
+            (
+                analysis.pinyin,
+                analysis.complete,
+                analysis.terminal.to_string(),
+                analysis.tokens,
+            )
+        }
     };
     let pinyin_letters =
         u32::try_from(raw.bytes().filter(u8::is_ascii_alphabetic).count()).unwrap_or(u32::MAX);

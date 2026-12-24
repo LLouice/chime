@@ -1264,6 +1264,23 @@ impl LatticeDecoder {
             .reranker
             .as_ref()
             .is_some_and(|r| r.supports_final_rerank());
+        // Cross-boundary adjacent transposition rescue (`nhiao` -> `nihao`, `zhognguo` ->
+        // `zhongguo`). Intra-syllable swaps are already covered by `expand_typo_spans`; only
+        // non-canonical Full-Pinyin input needs this extra probe, so canonical typing pays zero
+        // cost and every probe is a single adjacent swap.
+        if ctx.scheme == ShuangpinScheme::Full {
+            Self::rescue_full_transposition_candidates(
+                &lower_all,
+                raw_input,
+                &ctx.fuzzy,
+                lexicon,
+                user_store,
+                ctx,
+                full_is_canonical_pinyin,
+                &mut full_candidates,
+            );
+        }
+
         let contextual_single_syl = is_single_syllable_input && has_left_ctx;
         if let Some(reranker) = &self.reranker
             && (has_final_reranker || contextual_single_syl)
@@ -1689,6 +1706,7 @@ impl LatticeDecoder {
         Self::populate_mandarin_edges(
             lower,
             &syl_edges,
+            ctx.scheme,
             full_is_canonical,
             start_from,
             lexicon,
@@ -2038,6 +2056,49 @@ impl LatticeDecoder {
                             spans[i].push((i + 2, fid, -pen, MatchKind::Fuzzy));
                         }
                     }
+                    // Pair transposition typo (`lu` -> `ul` in Xiaohe): when the two keys of a
+                    // syllable arrived out of order, recover the intended pair with a bounded
+                    // penalty so common exact readings still win when they are strong.
+                    let is_pair_key = |b: u8| {
+                        b.is_ascii_lowercase()
+                            || (ctx.scheme == ShuangpinScheme::Microsoft && b == b';')
+                    };
+                    if is_pair_key(bytes[i])
+                        && is_pair_key(bytes[i + 1])
+                        && bytes[i] != bytes[i + 1]
+                    {
+                        let mut swapped_any = false;
+                        for id in expand_shuangpin_pair(ctx.scheme, bytes[i + 1], bytes[i]) {
+                            if !spans[i]
+                                .iter()
+                                .any(|&(e, existing, _, _)| e == i + 2 && existing == id)
+                            {
+                                spans[i].push((i + 2, id, -0.85, MatchKind::TypoCorrected));
+                                swapped_any = true;
+                            }
+                        }
+                        // A swapped pair may be followed by an omitted trailing initial
+                        // (`inh` in Xiaohe: swapped `ni` + `h` -> 你好). Add that single-key
+                        // abbreviation edge locally so the normal initial mask behavior for
+                        // valid complete pairs remains unchanged.
+                        let trailing_initial =
+                            swapped_any && i + 3 == n && bytes[i + 2].is_ascii_lowercase();
+                        if trailing_initial {
+                            for id in expand_shuangpin_initial(ctx.scheme, bytes[i + 2]) {
+                                if !spans[i + 2]
+                                    .iter()
+                                    .any(|&(e, existing, _, _)| e == i + 3 && existing == id)
+                                {
+                                    spans[i + 2].push((
+                                        i + 3,
+                                        id,
+                                        chime_phonetics::shuangpin::initial_log_cost(i + 3, n),
+                                        MatchKind::Abbreviation,
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     if has_touch_hints {
                         // 2D touch neighbor recovery for Shuangpin pairs.
                         for alt in &ctx.touch_hints[i].neighbors {
@@ -2198,6 +2259,203 @@ impl LatticeDecoder {
             }
         }
         spans
+    }
+
+    /// Recovers an adjacent-letter transposition that crosses a syllable boundary.
+    ///
+    /// `expand_typo_spans` only checks swaps inside one candidate syllable (`shaung` ->
+    /// `shuang`, `womne` -> `women`); fast typing can also swap the last key of one syllable
+    /// with the first key of the next (`nhiao` -> `nihao`, `zhognguo` -> `zhongguo`). For each
+    /// adjacent swap in a non-canonical Full-Pinyin buffer, probe whether the swapped buffer can
+    /// be segmented (with optional local typos) and add lexicon-backed `TypoCorrected`
+    /// candidates with a penalty. A small DP builds 3+ word phrases too, while merge preserves
+    /// existing lattice/personalized candidates instead of overriding user rejection.
+    #[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+    fn rescue_full_transposition_candidates(
+        lower: &str,
+        raw_input: &str,
+        fuzzy: &FuzzyConfig,
+        lexicon: &Lexicon,
+        user_store: &UserStore,
+        ctx: &DecodeContext<'_>,
+        full_is_canonical: bool,
+        full_candidates: &mut Vec<Candidate>,
+    ) {
+        if full_is_canonical || !(2..=48).contains(&lower.len()) {
+            return;
+        }
+        // Keep apostrophe boundaries in `raw` for displayed/consumed bytes, but probe adjacent
+        // swaps on the letter-only stream (`nh'iao` / `nhi'ao` -> `nihao`).
+        let key_bytes: Vec<u8> = lower.bytes().filter(|&b| b != b'\'').collect();
+        if !(2..=24).contains(&key_bytes.len()) || !key_bytes.iter().all(u8::is_ascii_lowercase) {
+            return;
+        }
+        let mut rescued: Vec<Candidate> = Vec::new();
+        for i in 0..key_bytes.len().saturating_sub(1) {
+            if key_bytes[i] == key_bytes[i + 1] {
+                continue;
+            }
+            let mut swapped = key_bytes.clone();
+            swapped.swap(i, i + 1);
+            let Ok(swapped) = String::from_utf8(swapped) else {
+                continue;
+            };
+            let Some(syls) = Self::segment_full_with_typos(&swapped, fuzzy) else {
+                continue;
+            };
+            if syls.is_empty() || syls.len() > 12 {
+                continue;
+            }
+            let phrases = Self::lookup_phrase_candidates(&syls, lexicon);
+            let mut push = |text: String, raw_score: f32, segments: usize| {
+                if rescued.iter().any(|c| c.text == text) {
+                    return;
+                }
+                let typo_pen = 1.45 + 0.90 * (segments.saturating_sub(1) as f32);
+                let user_delta = user_store
+                    .score_boost(raw_input, &text, ctx.app_bundle_id, ctx.now_epoch_secs)
+                    .clamp(-1.25, 2.20);
+                let single_pen = if text.chars().count() == 1 {
+                    -0.95
+                } else {
+                    0.0
+                };
+                rescued.push(Candidate {
+                    text,
+                    score: raw_score - typo_pen + user_delta + single_pen,
+                    kind: MatchKind::TypoCorrected,
+                    consumed_bytes: lower.len(),
+                });
+            };
+            for (text, raw_score, segments) in phrases {
+                push(text, raw_score, segments);
+            }
+        }
+        if rescued.is_empty() {
+            return;
+        }
+        // Preserve existing lattice candidates (and their UserStore rejection/personalization);
+        // rescue only fills texts that normal decoding could not produce.
+        for cand in rescued {
+            if !full_candidates.iter().any(|c| c.text == cand.text) {
+                full_candidates.push(cand);
+            }
+        }
+        full_candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+        full_candidates.truncate(36);
+    }
+
+    /// Independent Full-Pinyin segmenter for rescued transpositions.
+    ///
+    /// Unlike the UI `format_segmented_preedit` helper it does not early-return on
+    /// `PhonotacticEnglish`, and it resolves `lue`/`nue` through the active fuzzy config. A
+    /// minimal-cost DP allows one local typo per token (`mne` -> `men`) so one cross-boundary
+    /// swap plus other fast-typing slips (`nhiaowomne`) still recover.
+    fn segment_full_with_typos(
+        input: &str,
+        fuzzy: &FuzzyConfig,
+    ) -> Option<SmallVec<[SyllableId; 16]>> {
+        let n = input.len();
+        if n == 0 || n > 48 || !input.bytes().all(|b| b.is_ascii_lowercase()) {
+            return None;
+        }
+        let mut cost = vec![f32::INFINITY; n + 1];
+        let mut prev: Vec<Option<(usize, SyllableId)>> = vec![None; n + 1];
+        cost[0] = 0.0;
+        for start in 0..n {
+            if !cost[start].is_finite() {
+                continue;
+            }
+            let max_len = (n - start).min(7);
+            // Prefer longer exact tokens on equal cost.
+            for len in (1..=max_len).rev() {
+                let sub = &input[start..start + len];
+                // Bare nasal interjections (`m`/`n`/`ng`) are valid only as whole-input
+                // syllables; otherwise they split `mne` into `m`+`ne` and hide `men`.
+                let exact = fuzzy
+                    .lookup_exact(sub)
+                    .filter(|_| !(n > 3 && matches!(sub, "m" | "n" | "ng")));
+                let (id, extra) = if let Some(id) = exact {
+                    (id, 0.0)
+                } else if len >= 2 {
+                    let Some((id, edit)) = generate_typo_variants(sub)
+                        .into_iter()
+                        .min_by(|a, b| a.1.cost().total_cmp(&b.1.cost()))
+                    else {
+                        continue;
+                    };
+                    (id, 0.60 + edit.cost())
+                } else {
+                    continue;
+                };
+                let end = start + len;
+                let next_cost = cost[start] + extra;
+                if next_cost + 1e-6 < cost[end] {
+                    cost[end] = next_cost;
+                    prev[end] = Some((start, id));
+                }
+            }
+        }
+        if !cost[n].is_finite() {
+            return None;
+        }
+        let mut ids = SmallVec::new();
+        let mut pos = n;
+        while pos > 0 {
+            let (start, id) = prev[pos]?;
+            ids.push(id);
+            pos = start;
+        }
+        ids.reverse();
+        if ids.is_empty() || ids.len() > 16 {
+            None
+        } else {
+            Some(ids)
+        }
+    }
+
+    /// Builds top lexicon phrases from a syllable sequence using a bounded DP.
+    ///
+    /// Returns `(surface, summed_log_prob, segment_count)`; callers apply the typo penalty per
+    /// boundary. Supports 1-word entries, 2-part splits, and 3+ word sentences.
+    fn lookup_phrase_candidates(
+        syls: &[SyllableId],
+        lexicon: &Lexicon,
+    ) -> Vec<(String, f32, usize)> {
+        let n = syls.len();
+        let mut best: Vec<Vec<(f32, usize, String)>> = vec![Vec::new(); n + 1];
+        best[0].push((0.0, 0, String::new()));
+        for start in 0..n {
+            if best[start].is_empty() {
+                continue;
+            }
+            for end in (start + 1)..=n {
+                let entries = lexicon.lookup_exact(&syls[start..end]);
+                for entry in entries.into_iter().take(2) {
+                    let prefixes = best[start].clone();
+                    for (base_score, base_segments, base_text) in &prefixes {
+                        let text = format!("{base_text}{}", entry.surface);
+                        let raw_score = base_score + entry.log_prob;
+                        let segments = base_segments + 1;
+                        let slot = &mut best[end];
+                        if let Some(existing) = slot.iter_mut().find(|(_, _, t)| *t == text) {
+                            if raw_score > existing.0 {
+                                existing.0 = raw_score;
+                                existing.1 = segments;
+                            }
+                        } else {
+                            slot.push((raw_score, segments, text));
+                        }
+                        slot.sort_by(|a, b| b.0.total_cmp(&a.0));
+                        slot.truncate(2);
+                    }
+                }
+            }
+        }
+        best[n]
+            .iter()
+            .map(|(score, segments, text)| (text.clone(), *score, *segments))
+            .collect()
     }
 
     fn expand_typo_spans(
@@ -2384,6 +2642,7 @@ impl LatticeDecoder {
     fn populate_mandarin_edges(
         lower: &str,
         syl_edges: &[Vec<(usize, SyllableId, f32, MatchKind)>],
+        scheme: ShuangpinScheme,
         full_is_canonical: bool,
         start_from: usize,
         lexicon: &Lexicon,
@@ -2440,13 +2699,25 @@ impl LatticeDecoder {
                                 -1.65
                             }
                             MatchKind::TypoCorrected => {
+                                // Full Pinyin suppresses typo guesses on an already-valid single
+                                // syllable; Shuangpin raw keys can coincidentally look valid in
+                                // Full Pinyin (`lu`), so pair-swap recovery must stay eligible.
                                 if start == 0
                                     && cur_end == n
+                                    && scheme == ShuangpinScheme::Full
                                     && chime_phonetics::is_valid_syllable(raw_slice)
                                 {
                                     continue;
                                 }
-                                if entry.log_prob < -4.15 {
+                                let min_lp = if scheme == ShuangpinScheme::Full {
+                                    -4.15
+                                } else {
+                                    // Shuangpin pair-swap single chars can be rare in a small
+                                    // lexicon (`兴` from swapped Microsoft `;x`), while exact
+                                    // pairs still win; only avoid injecting cold Full chars.
+                                    f32::NEG_INFINITY
+                                };
+                                if entry.log_prob < min_lp {
                                     continue;
                                 }
                                 -0.95
@@ -3245,6 +3516,97 @@ mod tests {
 
         let cands2 = dec.decode("nohao", &lex, &store, &ctx);
         assert_eq!(cands2[0].text, "你好");
+    }
+
+    #[test]
+    fn test_should_recover_cross_syllable_and_shuangpin_pair_transpositions() {
+        let lex = Lexicon::with_builtin_seed();
+        let store = UserStore::new();
+        let dec = LatticeDecoder::new();
+        let ctx = DecodeContext::default();
+
+        // Full Pinyin swaps that cross syllable boundaries (`nhi'ao` / `zhognguo`) and local
+        // swaps must all produce the intended phrase with TypoCorrected provenance.
+        for (raw, expected) in [
+            ("nhiao", "你好"),
+            ("nh'iao", "你好"),
+            ("nhi'ao", "你好"),
+            ("zhognguo", "中国"),
+            ("womne", "我们"),
+            ("shijei", "世界"),
+            ("nihaoshijei", "你好世界"),
+            ("nihaowomne", "你好我们"),
+            ("nhiaowomne", "你好我们"),
+            ("jintiawnomne", "今天我们"),
+            ("zhongguonhiaoshijie", "中国你好世界"),
+            ("zaotingceule", "早停策略"),
+        ] {
+            let cands = dec.decode(raw, &lex, &store, &ctx);
+            assert_eq!(cands[0].text, expected, "{raw}");
+            assert_eq!(cands[0].kind, MatchKind::TypoCorrected, "{raw}");
+        }
+
+        // Canonical exact input must stay Exact and never be hijacked by typo rescue.
+        let exact = dec.decode("nihaoshijie", &lex, &store, &ctx);
+        assert_eq!(exact[0].text, "你好世界");
+        assert_eq!(exact[0].kind, MatchKind::Exact);
+
+        // Shuangpin pair transposition: Xiaohe `lu` swapped keys recover `ul` -> 双.
+        let sp_ctx = DecodeContext {
+            scheme: ShuangpinScheme::Xiaohe,
+            ..DecodeContext::default()
+        };
+        let swapped = dec.decode("lu", &lex, &store, &sp_ctx);
+        assert_eq!(swapped[0].text, "双");
+        assert_eq!(swapped[0].kind, MatchKind::TypoCorrected);
+        let exact_sp = dec.decode("ul", &lex, &store, &sp_ctx);
+        assert_eq!(exact_sp[0].text, "双");
+        assert_eq!(exact_sp[0].kind, MatchKind::Exact);
+
+        // Swapped pair can still connect to a trailing initial (`inh` -> `ni` + `h` -> 你好).
+        let trailing_swap = dec.decode("inh", &lex, &store, &sp_ctx);
+        assert_eq!(trailing_swap[0].text, "你好");
+        assert_eq!(trailing_swap[0].kind, MatchKind::TypoCorrected);
+
+        // Microsoft `;` (`ing`) participates in pair-swap recovery; build a small explicit
+        // entry because the builtin test seed lacks `xing` lexicon words.
+        let mut ms_lex = Lexicon::with_builtin_seed();
+        ms_lex.insert_pinyin_word("兴", "xing", -4.0, false);
+        let ms_ctx = DecodeContext {
+            scheme: ShuangpinScheme::Microsoft,
+            ..DecodeContext::default()
+        };
+        let semicolon_swap = dec.decode(";x", &ms_lex, &store, &ms_ctx);
+        assert_eq!(semicolon_swap[0].text, "兴");
+        assert_eq!(semicolon_swap[0].kind, MatchKind::TypoCorrected);
+    }
+
+    #[test]
+    fn test_should_recover_common_local_swaps_for_phrases() {
+        let mut lex = Lexicon::with_builtin_seed();
+        // Built-in seed lacks these everyday words; insert explicit entries so the test covers
+        // decoder typo recovery rather than dictionary coverage.
+        for (surface, pinyin) in [
+            ("谢谢", "xie xie"),
+            ("朋友", "peng you"),
+            ("开心", "kai xin"),
+            ("明天", "ming tian"),
+        ] {
+            lex.insert_pinyin_word(surface, pinyin, -4.0, false);
+        }
+        let store = UserStore::new();
+        let dec = LatticeDecoder::new();
+        let ctx = DecodeContext::default();
+        for (raw, expected) in [
+            ("xeixie", "谢谢"),
+            ("pengoyu", "朋友"),
+            ("kaixni", "开心"),
+            ("mingtain", "明天"),
+        ] {
+            let cands = dec.decode(raw, &lex, &store, &ctx);
+            assert_eq!(cands[0].text, expected, "{raw}");
+            assert_eq!(cands[0].kind, MatchKind::TypoCorrected, "{raw}");
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import XCTest
+
 @testable import ChimeIME
 
 final class AIPinyinCandidatesTests: XCTestCase {
@@ -702,6 +703,81 @@ final class AIPinyinCandidatesTests: XCTestCase {
             hints: [hint("chrome", kind: "CodeSwitch", rank: 1)]
         )
         XCTAssertFalse(structuredEligible(likelyEnglish, config: config6))
+    }
+
+    func testStructuredPolicyTypoCorrectedTranspositionTriggersBelowMinChars() {
+        let config6 = makeConfig(minChars: 6)
+        let typoShort = makeInput(
+            raw: "womne",
+            pinyin: "wo'men",
+            letters: 5,
+            tokens: 2,
+            hints: [hint("我们", kind: "TypoCorrected", rank: 1)]
+        )
+        XCTAssertTrue(AIWholeSentencePolicy.hasTypoCorrectedEvidence(typoShort))
+        XCTAssertTrue(AIWholeSentencePolicy.hasCJKEvidence(typoShort))
+        XCTAssertTrue(structuredEligible(typoShort, config: config6))
+
+        // Corrected Shuangpin payload after core metadata repair (`lu'pb` -> `shuang'pin`),
+        // with minChars high enough that only typoOK can trigger. Case-insensitive kind too.
+        let shuangpinTypo = makeInput(
+            raw: "lu'pb",
+            pinyin: "shuang'pin",
+            scheme: "xiaohe",
+            letters: 4,
+            tokens: 2,
+            hints: [hint("双拼", kind: "typoCorrected", rank: 1)]
+        )
+        XCTAssertTrue(structuredEligible(shuangpinTypo, config: makeConfig(minChars: 10)))
+
+        // Exact top hint + secondary TypoCorrected hint must not relax min_chars (`nihao`).
+        let exactWithSecondaryTypo = makeInput(
+            raw: "nihao",
+            pinyin: "ni'hao",
+            letters: 5,
+            tokens: 2,
+            hints: [
+                hint("你好", kind: "Exact", rank: 1),
+                hint("你还", kind: "TypoCorrected", rank: 2),
+            ]
+        )
+        XCTAssertFalse(AIWholeSentencePolicy.hasTypoCorrectedEvidence(exactWithSecondaryTypo))
+        XCTAssertFalse(structuredEligible(exactWithSecondaryTypo, config: config6))
+
+        // Short English look-alike (`wifi`, 4 letters) with a TypoCorrected CJK top hint must
+        // stay below typoOK's 5-letter threshold.
+        let shortEnglishLookalike = makeInput(
+            raw: "wifi",
+            pinyin: "wi'fi",
+            letters: 4,
+            tokens: 2,
+            hints: [hint("我地", kind: "TypoCorrected", rank: 1)]
+        )
+        XCTAssertTrue(AIWholeSentencePolicy.hasTypoCorrectedEvidence(shortEnglishLookalike))
+        XCTAssertFalse(structuredEligible(shortEnglishLookalike, config: config6))
+
+        // One-token typo evidence stays below the multi-syllable trigger threshold.
+        let singleToken = makeInput(
+            raw: "lu",
+            pinyin: "lv",
+            scheme: "xiaohe",
+            letters: 2,
+            tokens: 1,
+            hints: [hint("双", kind: "TypoCorrected", rank: 1)]
+        )
+        XCTAssertFalse(structuredEligible(singleToken, config: config6))
+
+        // English spelling transposition has no CJK evidence and stays suppressed.
+        let englishTypo = makeInput(
+            raw: "teh",
+            pinyin: "teh",
+            letters: 3,
+            tokens: 1,
+            hasCJK: false,
+            hints: [hint("the", kind: "TypoCorrected", rank: 1)]
+        )
+        XCTAssertFalse(AIWholeSentencePolicy.hasCJKEvidence(englishTypo))
+        XCTAssertFalse(structuredEligible(englishTypo, config: makeConfig(minChars: 3)))
     }
 
     func testStructuredPolicyShuangpinCompleteTrailingInitialAndIncomplete() {
@@ -1704,7 +1780,8 @@ final class AIPinyinCandidatesTests: XCTestCase {
         XCTAssertNotNil(candidateButton)
         XCTAssertEqual(candidateButton?.toolTip, long)
         let screenWidth = NSScreen.main?.visibleFrame.width ?? 1440
-        XCTAssertLessThanOrEqual(candidateButton?.frame.width ?? .infinity, min(420, screenWidth) + 4)
+        XCTAssertLessThanOrEqual(
+            candidateButton?.frame.width ?? .infinity, min(420, screenWidth) + 4)
     }
 
     // MARK: - Profile menu labels (pure values used by the input menu)
