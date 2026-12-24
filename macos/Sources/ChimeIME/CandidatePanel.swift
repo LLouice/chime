@@ -40,7 +40,9 @@ public enum CandidateThemePalette: String, CaseIterable, Sendable {
         }
     }
 
-    private static func dynamic(light: (CGFloat, CGFloat, CGFloat, CGFloat), dark: (CGFloat, CGFloat, CGFloat, CGFloat)) -> NSColor {
+    private static func dynamic(
+        light: (CGFloat, CGFloat, CGFloat, CGFloat), dark: (CGFloat, CGFloat, CGFloat, CGFloat)
+    ) -> NSColor {
         NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             let c = isDark ? dark : light
@@ -54,15 +56,20 @@ public enum CandidateThemePalette: String, CaseIterable, Sendable {
         case .system, .appleNative:
             return .clear
         case .mistBlue:
-            return Self.dynamic(light: (0.945, 0.969, 0.992, 0.84), dark: (0.102, 0.137, 0.184, 0.84))
+            return Self.dynamic(
+                light: (0.945, 0.969, 0.992, 0.84), dark: (0.102, 0.137, 0.184, 0.84))
         case .celadon:
-            return Self.dynamic(light: (0.945, 0.973, 0.961, 0.84), dark: (0.102, 0.149, 0.133, 0.84))
+            return Self.dynamic(
+                light: (0.945, 0.973, 0.961, 0.84), dark: (0.102, 0.149, 0.133, 0.84))
         case .ricePaper:
-            return Self.dynamic(light: (0.980, 0.965, 0.933, 0.88), dark: (0.153, 0.141, 0.122, 0.86))
+            return Self.dynamic(
+                light: (0.980, 0.965, 0.933, 0.88), dark: (0.153, 0.141, 0.122, 0.86))
         case .sakuraMist:
-            return Self.dynamic(light: (0.992, 0.957, 0.965, 0.85), dark: (0.165, 0.118, 0.137, 0.85))
+            return Self.dynamic(
+                light: (0.992, 0.957, 0.965, 0.85), dark: (0.165, 0.118, 0.137, 0.85))
         case .inkSlate:
-            return Self.dynamic(light: (0.965, 0.969, 0.973, 0.88), dark: (0.122, 0.125, 0.137, 0.88))
+            return Self.dynamic(
+                light: (0.965, 0.969, 0.973, 0.88), dark: (0.122, 0.125, 0.137, 0.88))
         }
     }
 
@@ -73,15 +80,20 @@ public enum CandidateThemePalette: String, CaseIterable, Sendable {
         case .appleNative:
             return NSColor.separatorColor.withAlphaComponent(0.28)
         case .mistBlue:
-            return Self.dynamic(light: (0.690, 0.800, 0.902, 0.65), dark: (0.310, 0.455, 0.608, 0.50))
+            return Self.dynamic(
+                light: (0.690, 0.800, 0.902, 0.65), dark: (0.310, 0.455, 0.608, 0.50))
         case .celadon:
-            return Self.dynamic(light: (0.686, 0.824, 0.761, 0.65), dark: (0.298, 0.486, 0.412, 0.50))
+            return Self.dynamic(
+                light: (0.686, 0.824, 0.761, 0.65), dark: (0.298, 0.486, 0.412, 0.50))
         case .ricePaper:
-            return Self.dynamic(light: (0.855, 0.808, 0.725, 0.72), dark: (0.431, 0.376, 0.306, 0.52))
+            return Self.dynamic(
+                light: (0.855, 0.808, 0.725, 0.72), dark: (0.431, 0.376, 0.306, 0.52))
         case .sakuraMist:
-            return Self.dynamic(light: (0.906, 0.769, 0.804, 0.65), dark: (0.518, 0.341, 0.396, 0.50))
+            return Self.dynamic(
+                light: (0.906, 0.769, 0.804, 0.65), dark: (0.518, 0.341, 0.396, 0.50))
         case .inkSlate:
-            return Self.dynamic(light: (0.800, 0.816, 0.835, 0.70), dark: (0.325, 0.341, 0.369, 0.55))
+            return Self.dynamic(
+                light: (0.800, 0.816, 0.835, 0.70), dark: (0.325, 0.341, 0.369, 0.55))
         }
     }
 
@@ -118,7 +130,8 @@ public enum CandidateThemePalette: String, CaseIterable, Sendable {
         case .system:
             return NSColor.controlAccentColor.withAlphaComponent(0.28)
         case .appleNative:
-            return NSColor.controlAccentColor.blended(withFraction: 0.12, of: .black) ?? NSColor.controlAccentColor
+            return NSColor.controlAccentColor.blended(withFraction: 0.12, of: .black)
+                ?? NSColor.controlAccentColor
         default:
             return accentColor.withAlphaComponent(0.25)
         }
@@ -234,6 +247,7 @@ public final class CandidatePanel: NSPanel {
 
     private var aiSuggestions: [String] = []
     private var aiSuggestionIndex: Int = 0
+    private var aiSuggestionLabel: String = "✨ AI 整句"
     private var lastResponse: ChimeResponse?
     private var lastCaretRect: NSRect?
 
@@ -264,6 +278,7 @@ public final class CandidatePanel: NSPanel {
         let ghostText: String
         let aiSuggestions: [String]
         let aiSuggestionIndex: Int
+        let aiSuggestionLabel: String
         let inlineEnglishMode: Bool
         let chinesePunctuation: Bool
         let candidateLayout: String
@@ -385,6 +400,7 @@ public final class CandidatePanel: NSPanel {
             ghostText: response.ghost_text,
             aiSuggestions: aiSuggestions,
             aiSuggestionIndex: aiSuggestionIndex,
+            aiSuggestionLabel: aiSuggestionLabel,
             inlineEnglishMode: response.inline_english_mode,
             chinesePunctuation: response.chinese_punctuation,
             candidateLayout: response.candidate_layout,
@@ -410,7 +426,9 @@ public final class CandidatePanel: NSPanel {
 
         if candidates.isEmpty && !response.ghost_text.isEmpty {
             rootStack.addArrangedSubview(
-                buildGhostCompletionPill(ghostText: response.ghost_text, fontSize: fontSize, cellHeight: lockedCellHeight)
+                buildGhostCompletionPill(
+                    ghostText: response.ghost_text, fontSize: fontSize, cellHeight: lockedCellHeight
+                )
             )
         } else if !candidates.isEmpty && response.grid_expanded {
             buildExpandedGrid(
@@ -471,7 +489,8 @@ public final class CandidatePanel: NSPanel {
             }
             origin = NSPoint(x: round(x), y: round(placement.y))
         } else {
-            let effectiveAnchor = resolveSessionAnchor(incomingCaret: caretRect, wasVisible: wasVisible)
+            let effectiveAnchor = resolveSessionAnchor(
+                incomingCaret: caretRect, wasVisible: wasVisible)
             let (computedOrigin, placedAbove) = Self.anchoredOrigin(
                 size: fitting,
                 caretRect: effectiveAnchor,
@@ -518,6 +537,7 @@ public final class CandidatePanel: NSPanel {
     public func hide() {
         aiSuggestions = []
         aiSuggestionIndex = 0
+        aiSuggestionLabel = "✨ AI 整句"
         lastResponse = nil
         lastCaretRect = nil
         sessionAnchorCaret = nil
@@ -532,21 +552,28 @@ public final class CandidatePanel: NSPanel {
     /// Stores or clears the automatic AI whole-sentence suggestions while the panel is visible.
     /// A hidden panel never holds an invisible pending suggestion; visible panels re-render from
     /// the last response without moving the locked caret anchor.
-    public func setAISuggestions(_ suggestions: [String]) {
+    public func setAISuggestions(_ suggestions: [String], label: String = "✨ AI 整句") {
         let normalized = suggestions.compactMap { raw -> String? in
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLabel = trimmedLabel.isEmpty ? "✨ AI 整句" : trimmedLabel
         guard isVisible, let lastResponse else {
             if normalized.isEmpty {
                 aiSuggestions = []
                 aiSuggestionIndex = 0
+                aiSuggestionLabel = "✨ AI 整句"
             }
             return
         }
-        guard normalized != aiSuggestions || aiSuggestionIndex != 0 else { return }
+        guard
+            normalized != aiSuggestions || aiSuggestionIndex != 0
+                || effectiveLabel != aiSuggestionLabel
+        else { return }
         aiSuggestions = normalized
         aiSuggestionIndex = 0
+        aiSuggestionLabel = effectiveLabel
         update(
             response: lastResponse,
             caretRect: lastCaretRect ?? sessionAnchorCaret ?? .zero,
@@ -605,11 +632,12 @@ public final class CandidatePanel: NSPanel {
             placedAbove = spaceAbove > spaceBelow
         }
 
-        let y: CGFloat = if placedAbove {
-            min(visible.maxY - fittingHeight - margin, aboveY)
-        } else {
-            max(visible.minY + margin, belowY)
-        }
+        let y: CGFloat =
+            if placedAbove {
+                min(visible.maxY - fittingHeight - margin, aboveY)
+            } else {
+                max(visible.minY + margin, belowY)
+            }
         return (y, placedAbove)
     }
 
@@ -620,7 +648,9 @@ public final class CandidatePanel: NSPanel {
             return incomingCaret
         }
         let incomingScreenFrame = Self.screen(for: incomingCaret.origin)?.frame
-        if let prevScreen = lastAnchorScreenFrame, let newScreen = incomingScreenFrame, prevScreen != newScreen {
+        if let prevScreen = lastAnchorScreenFrame, let newScreen = incomingScreenFrame,
+            prevScreen != newScreen
+        {
             // User moved across monitors: adopt the new monitor's caret.
             sessionPlacedAbove = nil
             return incomingCaret
@@ -665,7 +695,7 @@ public final class CandidatePanel: NSPanel {
         row.spacing = 6
         row.translatesAutoresizingMaskIntoConstraints = false
 
-        let badge = makeTagBadge(text: "✨ AI 整句", accent: true)
+        let badge = makeTagBadge(text: aiSuggestionLabel, accent: true)
         let resultFont = NSFont.systemFont(
             ofSize: min(15, max(12, fontSize - 1)),
             weight: .medium
@@ -804,7 +834,9 @@ public final class CandidatePanel: NSPanel {
 
     // MARK: - 1. Ghost Completion Pill (`一路 Tab`)
 
-    private func buildGhostCompletionPill(ghostText: String, fontSize: CGFloat, cellHeight: CGFloat) -> NSView {
+    private func buildGhostCompletionPill(ghostText: String, fontSize: CGFloat, cellHeight: CGFloat)
+        -> NSView
+    {
         let container = ClickableActionView(hoverEnabled: true) { [weak self] in
             self?.onSelectCandidate?(0)
         }
@@ -832,7 +864,7 @@ public final class CandidatePanel: NSPanel {
             container.heightAnchor.constraint(equalToConstant: cellHeight),
             row.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 4),
             row.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -4),
-            row.centerYAnchor.constraint(equalTo: container.centerYAnchor)
+            row.centerYAnchor.constraint(equalTo: container.centerYAnchor),
         ])
         return container
     }
@@ -895,7 +927,8 @@ public final class CandidatePanel: NSPanel {
         header.spacing = 8
 
         let preeditLabel = NSTextField(labelWithString: response.preedit_text)
-        preeditLabel.font = NSFont.monospacedSystemFont(ofSize: min(24, max(12, fontSize - 3)), weight: .medium)
+        preeditLabel.font = NSFont.monospacedSystemFont(
+            ofSize: min(24, max(12, fontSize - 3)), weight: .medium)
         preeditLabel.textColor = theme.secondaryText
         header.addArrangedSubview(preeditLabel)
 
@@ -973,8 +1006,9 @@ public final class CandidatePanel: NSPanel {
                     let empty = NSView()
                     empty.translatesAutoresizingMaskIntoConstraints = false
                     NSLayoutConstraint.activate([
-                        empty.widthAnchor.constraint(greaterThanOrEqualToConstant: gridCellMinWidth),
-                        empty.heightAnchor.constraint(equalToConstant: cellHeight)
+                        empty.widthAnchor.constraint(
+                            greaterThanOrEqualToConstant: gridCellMinWidth),
+                        empty.heightAnchor.constraint(equalToConstant: cellHeight),
                     ])
                     rowStack.addArrangedSubview(empty)
                 }
@@ -1025,15 +1059,19 @@ public final class CandidatePanel: NSPanel {
         let horizontalInset = max(7.0, round(fontSize * 0.45))
         var constraints = [
             container.heightAnchor.constraint(equalToConstant: fixedHeight),
-            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: horizontalInset),
-            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -horizontalInset),
-            label.centerYAnchor.constraint(equalTo: container.centerYAnchor)
+            label.leadingAnchor.constraint(
+                equalTo: container.leadingAnchor, constant: horizontalInset),
+            label.trailingAnchor.constraint(
+                equalTo: container.trailingAnchor, constant: -horizontalInset),
+            label.centerYAnchor.constraint(equalTo: container.centerYAnchor),
         ]
         if let fixedWidth {
-            constraints.append(container.widthAnchor.constraint(greaterThanOrEqualToConstant: fixedWidth))
+            constraints.append(
+                container.widthAnchor.constraint(greaterThanOrEqualToConstant: fixedWidth))
         }
         if let maxWidth {
-            constraints.append(container.widthAnchor.constraint(lessThanOrEqualToConstant: maxWidth))
+            constraints.append(
+                container.widthAnchor.constraint(lessThanOrEqualToConstant: maxWidth))
         }
         NSLayoutConstraint.activate(constraints)
         return container
@@ -1050,17 +1088,18 @@ public final class CandidatePanel: NSPanel {
         if let num = displayNumber {
             let indexAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: idxSize, weight: .medium),
-                .foregroundColor: isSelected ? theme.selectedIndexText : theme.secondaryText
+                .foregroundColor: isSelected ? theme.selectedIndexText : theme.secondaryText,
             ]
             result.append(NSAttributedString(string: "\(num). ", attributes: indexAttrs))
         }
 
         var wordAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: fontSize, weight: isSelected ? .semibold : .regular),
-            .foregroundColor: isSelected ? theme.selectedPrimaryText : theme.primaryText
+            .foregroundColor: isSelected ? theme.selectedPrimaryText : theme.primaryText,
         ]
         if item.kind == "TypoCorrected" {
-            wordAttrs[.underlineStyle] = NSUnderlineStyle.patternDot.rawValue | NSUnderlineStyle.single.rawValue
+            wordAttrs[.underlineStyle] =
+                NSUnderlineStyle.patternDot.rawValue | NSUnderlineStyle.single.rawValue
             wordAttrs[.underlineColor] = NSColor.systemOrange
         }
         result.append(NSAttributedString(string: item.text, attributes: wordAttrs))
@@ -1068,7 +1107,7 @@ public final class CandidatePanel: NSPanel {
         if item.kind == "Completion" {
             let tabAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: max(11, round(fontSize * 0.72)), weight: .medium),
-                .foregroundColor: isSelected ? theme.selectedIndexText : theme.accentColor
+                .foregroundColor: isSelected ? theme.selectedIndexText : theme.accentColor,
             ]
             result.append(NSAttributedString(string: " ⇥", attributes: tabAttrs))
         }
@@ -1094,7 +1133,7 @@ public final class CandidatePanel: NSPanel {
             lbl.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 5),
             lbl.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -5),
             lbl.topAnchor.constraint(equalTo: box.topAnchor, constant: 2),
-            lbl.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -2)
+            lbl.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -2),
         ])
         return box
     }
@@ -1121,14 +1160,16 @@ public final class CandidatePanel: NSPanel {
         if let symbolName {
             let icon = NSImageView()
             icon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: title)?
-                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
+                .withSymbolConfiguration(
+                    NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
             icon.contentTintColor = theme.secondaryText
             // A symbol's intrinsic height is the image, not the font, so borrow a text label's height.
             let probe = NSTextField(labelWithString: title)
             probe.font = font
             // Read the probe as a constant: a constraint to a detached view dangles once ARC frees it.
             extraConstraints.append(
-                icon.heightAnchor.constraint(equalToConstant: ceil(probe.intrinsicContentSize.height))
+                icon.heightAnchor.constraint(
+                    equalToConstant: ceil(probe.intrinsicContentSize.height))
             )
             content = icon
         } else {
@@ -1139,13 +1180,14 @@ public final class CandidatePanel: NSPanel {
         }
         content.translatesAutoresizingMaskIntoConstraints = false
         btn.addSubview(content)
-        NSLayoutConstraint.activate(extraConstraints + [
-            content.leadingAnchor.constraint(equalTo: btn.leadingAnchor, constant: 6),
-            content.trailingAnchor.constraint(equalTo: btn.trailingAnchor, constant: -6),
-            // Top/bottom (not centerY) give the button its height; a symbol centers itself inside.
-            content.topAnchor.constraint(equalTo: btn.topAnchor, constant: 3),
-            content.bottomAnchor.constraint(equalTo: btn.bottomAnchor, constant: -3)
-        ])
+        NSLayoutConstraint.activate(
+            extraConstraints + [
+                content.leadingAnchor.constraint(equalTo: btn.leadingAnchor, constant: 6),
+                content.trailingAnchor.constraint(equalTo: btn.trailingAnchor, constant: -6),
+                // Top/bottom (not centerY) give the button its height; a symbol centers itself inside.
+                content.topAnchor.constraint(equalTo: btn.topAnchor, constant: 3),
+                content.bottomAnchor.constraint(equalTo: btn.bottomAnchor, constant: -3),
+            ])
         return btn
     }
 
@@ -1177,9 +1219,11 @@ public final class CandidatePanel: NSPanel {
             // Respect locked orientation unless the panel would physically clip off-screen
             // (e.g. expanding from compact bar to 5x5 grid near the bottom edge).
             if locked {
-                placedAbove = (aboveY + size.height <= visible.maxY - 4.0) || (belowY < visible.minY + 4.0)
+                placedAbove =
+                    (aboveY + size.height <= visible.maxY - 4.0) || (belowY < visible.minY + 4.0)
             } else {
-                placedAbove = belowY < visible.minY + 4.0 && (aboveY + size.height <= visible.maxY - 4.0)
+                placedAbove =
+                    belowY < visible.minY + 4.0 && (aboveY + size.height <= visible.maxY - 4.0)
             }
         } else {
             placedAbove = belowY < visible.minY + 4.0
@@ -1268,10 +1312,14 @@ public final class StatusToastPanel: NSPanel {
         labelHost.translatesAutoresizingMaskIntoConstraints = false
         labelHost.addSubview(label)
         labelPadding = [
-            label.leadingAnchor.constraint(equalTo: labelHost.leadingAnchor, constant: chromeAppearance.paddingH),
-            label.trailingAnchor.constraint(equalTo: labelHost.trailingAnchor, constant: -chromeAppearance.paddingH),
-            label.topAnchor.constraint(equalTo: labelHost.topAnchor, constant: chromeAppearance.paddingV),
-            label.bottomAnchor.constraint(equalTo: labelHost.bottomAnchor, constant: -chromeAppearance.paddingV)
+            label.leadingAnchor.constraint(
+                equalTo: labelHost.leadingAnchor, constant: chromeAppearance.paddingH),
+            label.trailingAnchor.constraint(
+                equalTo: labelHost.trailingAnchor, constant: -chromeAppearance.paddingH),
+            label.topAnchor.constraint(
+                equalTo: labelHost.topAnchor, constant: chromeAppearance.paddingV),
+            label.bottomAnchor.constraint(
+                equalTo: labelHost.bottomAnchor, constant: -chromeAppearance.paddingV),
         ]
         NSLayoutConstraint.activate(labelPadding)
 
@@ -1315,15 +1363,17 @@ public final class StatusToastPanel: NSPanel {
         dismissTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(600))
             guard !Task.isCancelled, let self else { return }
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.14
-                self.animator().alphaValue = 0.0
-            }, completionHandler: { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self, self.alphaValue < 0.05 else { return }
-                    self.orderOut(nil)
-                }
-            })
+            NSAnimationContext.runAnimationGroup(
+                { ctx in
+                    ctx.duration = 0.14
+                    self.animator().alphaValue = 0.0
+                },
+                completionHandler: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.alphaValue < 0.05 else { return }
+                        self.orderOut(nil)
+                    }
+                })
         }
     }
 
@@ -1366,12 +1416,13 @@ private final class ClickableCandidateView: NSView {
         for area in trackingAreas {
             removeTrackingArea(area)
         }
-        addTrackingArea(NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        ))
+        addTrackingArea(
+            NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            ))
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -1464,12 +1515,13 @@ private final class ClickableActionView: NSView {
         for area in trackingAreas {
             removeTrackingArea(area)
         }
-        addTrackingArea(NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        ))
+        addTrackingArea(
+            NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            ))
     }
 
     override func mouseEntered(with event: NSEvent) {

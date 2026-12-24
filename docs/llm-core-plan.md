@@ -223,6 +223,15 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - 已知未收口：Notes/Chrome/VS Code/微信/飞书与暗色/窄屏/大字号矩阵未跑；Developer ID/公证 blocked（0 identities）；历史 Keychain account 清理未做。当前安装的是已验证 `c222d4e4…`（`1417bbc`）；`db17253` 首键配置加载修复已在 `main`，待下次构建安装。
 - 待确认/后续清理：本轮 fresh migration 继续新增历史 account（当前 active 以 `llm.toml` 为准；历史 E2314DA9/052F2769/DC918119/07A48470/40FCD323/8D8E2666/906929FF/33E77D76/B1B477D7 等），解锁 Keychain 后用 `security delete-generic-password -s app.tyrchen.inputmethod.Chime.llm -a <旧 account>` 清理，勿删当前。
 
+## M3b 短词补充召回（2026-12-24，observed；代码/测试 + endpoint probe）
+
+- 背景：截图 `fan'chuang` 想打“帆船”，本地候选为翻窗/方窗/焊穿…，AI 却给整句“他翻窗进了房间。”；根因是短词走整句预测且 `uan/uang` 近音召回缺失。
+- 模式路由：`AIAutoMode`（`recall`/`sentence`），`AIWholeSentencePolicy.responseMode` 在 `input.tokens` 非空时按完整 token 数（含 English/code，不受 apostrophe 影响）≤3 判为召回，空时回退 `token_count`/preedit 音节数；`fan'chuang`（2 tokens）走 `✨ AI 召回`，`nihaoshijie`（4 tokens）保留 `✨ AI 整句`。
+- LLM/FFI：新增 `PINYIN_RECALL_SYSTEM_PROMPT`、`build_pinyin_recall_messages`、`LlmClient::convert_pinyin_recall_stream_with_cancel`、`chime_llm_convert_pinyin_recall_stream`；prompt 约束只输出 1–4 字短词/短语、不扩句，显式支持 `an/ang`、`uan/uang` 等近音并避免复读 hints，给出 `fan'chuang` 可召 `帆船` 的示例；recall 最多取 5 条以抵消本地 hints 过滤，复用解析/去重/1024 reasoning 预算。
+- Swift：`AIWholeSentenceController` 短词调用 recall FFI（请求 5）；`CandidatePanel` 支持 `✨ AI 召回`/`✨ AI 整句` 标签；recall 结果复用 parser `dedupeKey`（去空白/标点+小写）过滤本地 hints 后再 cap 3；Tab/点击/动作热键继续工作；诊断事件（含进行中取消）带 `mode`；上屏 toast 按模式显示。
+- 验证：真实 endpoint recall probe `fan'chuang` 3/3 返回 `帆船`（首位，其余为翻船/翻窗/返厂）；`cargo test -p chime-llm` 28、`cargo test -p chime-ffi --lib llm` 27、Swift **187** 全绿；clippy/`cargo +nightly fmt --check` 通过。
+- 真机：新构建安装触发 recall 请求（`ai-auto` log reason/mode 已埋点），首轮请求真实 endpoint 返回 `reason=empty`（14.9s），未捕获最终 `✨ AI 召回` 行；留待下次真机复测。已安装构建 `bafc528c…`（M3b 首版；最新去重/cap5/mixed 修复已入源码待下次构建），输入源已恢复 ABC，配置已迁移 Keychain。
+
 ## 后续待办
 
 - 真机已补测 M1a/M1b/M2a/M2b1/M2d 主交互（Option+Return 胶囊/流式预览/备选循环/Enter 替换/Cmd+Z/Esc；`nihaoshijie` 自动整句 Tab；`nhsj` 多候选 `1/3→3/3` 切换/Tab/撤销；模糊 `zongguo`、混拼 `nihaosj`、混代码 `nihaochrome`、小鹤 `vsgo`）；仍待补测：M2a diff 颜色视觉、设置页多方案 Picker/复制/删除确认/名称编辑/损坏恢复、跨宿主（Chrome/Notes/Terminal）与暗色/窄屏视觉。

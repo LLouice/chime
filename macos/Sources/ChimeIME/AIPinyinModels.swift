@@ -175,7 +175,8 @@ public struct AIPinyinInputDTO: Codable, Sendable, Equatable {
         self.shorthand_tokens = try c.decodeIfPresent(UInt32.self, forKey: .shorthand_tokens) ?? 0
         self.mixed = try c.decodeIfPresent(Bool.self, forKey: .mixed) ?? false
         self.likely_english = try c.decodeIfPresent(Bool.self, forKey: .likely_english) ?? false
-        self.has_cjk_candidate = try c.decodeIfPresent(Bool.self, forKey: .has_cjk_candidate) ?? false
+        self.has_cjk_candidate =
+            try c.decodeIfPresent(Bool.self, forKey: .has_cjk_candidate) ?? false
         self.fuzzy_enabled = try c.decodeIfPresent([String].self, forKey: .fuzzy_enabled) ?? []
         self.tokens = try c.decodeIfPresent([AIInputTokenDTO].self, forKey: .tokens) ?? []
         self.hints = try c.decodeIfPresent([AICandidateHintDTO].self, forKey: .hints) ?? []
@@ -231,12 +232,13 @@ public struct AIPinyinInputDTO: Codable, Sendable, Equatable {
 /// caps the result to the frozen maximum of 3 candidates.
 enum AIWholeSentenceCandidateParser {
     static let maxCandidates = 3
+    static let maxRecallCandidates = 5
 
     private struct Payload: Decodable {
         let candidates: [String]
     }
 
-    static func parse(_ raw: String) -> [String] {
+    static func parse(_ raw: String, max: Int = maxCandidates) -> [String] {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         let decoded: [String]
@@ -251,7 +253,7 @@ enum AIWholeSentenceCandidateParser {
         } else {
             decoded = [trimmed]
         }
-        return sanitize(decoded)
+        return sanitize(decoded, max: max)
     }
 
     static func sanitize(_ rawCandidates: [String], max: Int = maxCandidates) -> [String] {
@@ -269,7 +271,7 @@ enum AIWholeSentenceCandidateParser {
         return result
     }
 
-    private static func dedupeKey(_ text: String) -> String {
+    static func dedupeKey(_ text: String) -> String {
         var view = String.UnicodeScalarView()
         for scalar in text.unicodeScalars {
             if CharacterSet.whitespacesAndNewlines.contains(scalar) { continue }

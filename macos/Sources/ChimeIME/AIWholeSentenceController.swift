@@ -9,12 +9,41 @@ private let aiWholeLog = Logger(
     category: "ai-auto"
 )
 
-/// Pure heuristics and context cleanup for the active-pinyin automatic AI whole-sentence
-/// suggestion. Kept free of AppKit/IMK state so every threshold and stripping rule is unit-testable.
+/// Whether the automatic AI request should supplement short-word candidates or generate a
+/// whole sentence. Short compositions (<=3 syllables) use word/phrase recall; longer ones keep
+/// whole-sentence prediction.
+enum AIAutoMode: String, Equatable, Sendable {
+    case recall
+    case sentence
+
+    var badge: String {
+        switch self {
+        case .recall: "✨ AI 召回"
+        case .sentence: "✨ AI 整句"
+        }
+    }
+}
+
+/// Pure heuristics and context cleanup for the active-pinyin automatic AI suggestion.
+/// Kept free of AppKit/IMK state so every threshold and stripping rule is unit-testable.
 enum AIWholeSentencePolicy {
     static let maxContextCharacters = 240
     static let tabKeyCode: UInt16 = 48
     static let trailingInitialExtraDelayMs: UInt32 = 150
+    static let shortRecallMaxTokens = 3
+
+    /// Chooses recall for short words/phrases and sentence generation only for longer inputs.
+    static func responseMode(input: AIPinyinInputDTO?, preedit: String) -> AIAutoMode {
+        let tokens: Int
+        if let input, !input.tokens.isEmpty {
+            // Count every token (including English/code) so mixed input does not flip mode based
+            // on whether the user typed apostrophe separators.
+            tokens = input.tokens.count
+        } else {
+            tokens = max(Int(input?.token_count ?? 0), syllableCount(preedit))
+        }
+        return tokens <= shortRecallMaxTokens ? .recall : .sentence
+    }
 
     /// Counts ASCII letters in the active preedit, ignoring `'`, spaces, and any already-selected
     /// Chinese partial prefix.
@@ -412,7 +441,8 @@ struct AIWholeSentenceTracker: Equatable, Sendable {
         generation: UInt64,
         requestID eventRequestID: UInt64,
         status: Int32,
-        text: String
+        text: String,
+        excluding: Set<String> = []
     ) -> FinalOutcome {
         guard self.generation == generation, phase == .requesting else { return .ignored }
         if requestID != 0, eventRequestID != 0, requestID != eventRequestID {
@@ -426,7 +456,14 @@ struct AIWholeSentenceTracker: Equatable, Sendable {
             phase = .failed
             return .failed
         }
-        let parsed = AIWholeSentenceCandidateParser.parse(text)
+        let parseLimit =
+            excluding.isEmpty
+            ? AIWholeSentenceCandidateParser.maxCandidates
+            : AIWholeSentenceCandidateParser.maxRecallCandidates
+        let parsedAll = AIWholeSentenceCandidateParser.parse(text, max: parseLimit).filter {
+            !excluding.contains(AIWholeSentenceCandidateParser.dedupeKey($0))
+        }
+        let parsed = Array(parsedAll.prefix(AIWholeSentenceCandidateParser.maxCandidates))
         guard let first = parsed.first else {
             suggestion = nil
             suggestions = []
@@ -593,6 +630,8 @@ public final class AIWholeSentenceController {
         let pinyinComplete: Bool
         /// Structured core evidence for the new candidates prompt/FFI; nil for older engines.
         let aiInput: AIPinyinInputDTO?
+        /// Short words use supplemental recall; longer input keeps whole-sentence prediction.
+        let mode: AIAutoMode
         let controllerKey: ObjectIdentifier
         let client: IMKTextInput
     }
@@ -679,6 +718,7 @@ public final class AIWholeSentenceController {
             rawPreedit: effectiveRaw,
             pinyinComplete: pinyinComplete,
             aiInput: aiInput,
+            mode: AIWholeSentencePolicy.responseMode(input: aiInput, preedit: preedit),
             controllerKey: controllerKey,
             client: client
         )
@@ -780,10 +820,11 @@ public final class AIWholeSentenceController {
                 "letters": "\(session.aiInput?.pinyin_letters ?? 0)",
                 "tokens": "\(session.aiInput?.token_count ?? 0)",
                 "hint": session.aiInput?.hints.first?.kind ?? "none",
+                "mode": session.mode.rawValue,
             ]
         )
         aiWholeLog.info(
-            "AI auto status=cancelled outcome=cancelled elapsed_ms=\(elapsedMs, privacy: .public)"
+            "AI auto status=cancelled outcome=cancelled mode=\(session.mode.rawValue, privacy: .public) elapsed_ms=\(elapsedMs, privacy: .public)"
         )
     }
 
@@ -871,7 +912,10 @@ public final class AIWholeSentenceController {
         ChimeEngineBridge.shared.setHadMarkedPreedit(for: controllerKey, value: false)
         CandidatePanel.shared.setAISuggestions([])
         CandidatePanel.shared.hide()
-        StatusToastPanel.shared.show(badge: "✨ AI 整句已上屏", caretRect: anchor)
+        StatusToastPanel.shared.show(
+            badge: "\(session.mode.badge)已上屏",
+            caretRect: anchor
+        )
         return true
     }
 
@@ -1000,16 +1044,30 @@ public final class AIWholeSentenceController {
         let requestID: UInt64 = preedit.withCString { pinyinC in
             context.withCString { contextC in
                 metaJSON.withCString { metaC in
-                    chime_llm_convert_pinyin_candidates_stream(
-                        pinyinC,
-                        contextC,
-                        metaC,
-                        3,
-                        nil,
-                        nil,
-                        aiWholeSentenceStreamCallback,
-                        raw
-                    )
+                    switch session.mode {
+                    case .recall:
+                        chime_llm_convert_pinyin_recall_stream(
+                            pinyinC,
+                            contextC,
+                            metaC,
+                            5,
+                            nil,
+                            nil,
+                            aiWholeSentenceStreamCallback,
+                            raw
+                        )
+                    case .sentence:
+                        chime_llm_convert_pinyin_candidates_stream(
+                            pinyinC,
+                            contextC,
+                            metaC,
+                            3,
+                            nil,
+                            nil,
+                            aiWholeSentenceStreamCallback,
+                            raw
+                        )
+                    }
                 }
             }
         }
@@ -1025,6 +1083,7 @@ public final class AIWholeSentenceController {
                     "letters": "\(session.aiInput?.pinyin_letters ?? 0)",
                     "tokens": "\(session.aiInput?.token_count ?? 0)",
                     "hint": session.aiInput?.hints.first?.kind ?? "none",
+                    "mode": session.mode.rawValue,
                 ]
             )
             aiWholeLog.info("AI auto status=start_failed")
@@ -1058,11 +1117,20 @@ public final class AIWholeSentenceController {
         else {
             return
         }
+        let localHints: Set<String> =
+            session.mode == .recall
+            ? Set(
+                (session.aiInput?.hints ?? []).map {
+                    AIWholeSentenceCandidateParser.dedupeKey($0.text)
+                }
+            )
+            : []
         let outcome = tracker.receiveFinal(
             generation: generation,
             requestID: event.requestID,
             status: event.status,
-            text: event.text
+            text: event.text,
+            excluding: localHints
         )
         let elapsedMs =
             requestStartedAt.map { Int(((CFAbsoluteTimeGetCurrent() - $0) * 1000).rounded()) } ?? 0
@@ -1087,6 +1155,7 @@ public final class AIWholeSentenceController {
             "letters": "\(session.aiInput?.pinyin_letters ?? 0)",
             "tokens": "\(session.aiInput?.token_count ?? 0)",
             "hint": session.aiInput?.hints.first?.kind ?? "none",
+            "mode": session.mode.rawValue,
         ]
         if statusTag == "error" {
             fields["reason"] = ChimeDiagnostics.classifyFailureReason(event.text)
@@ -1125,7 +1194,10 @@ public final class AIWholeSentenceController {
             CandidatePanel.shared.onCycleAISuggestion = { [weak self] delta in
                 self?.cycleFromPanel(delta: delta)
             }
-            CandidatePanel.shared.setAISuggestions(tracker.suggestions)
+            CandidatePanel.shared.setAISuggestions(
+                tracker.suggestions,
+                label: session.mode.badge
+            )
         }
     }
 

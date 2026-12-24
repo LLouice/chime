@@ -884,6 +884,39 @@ final class AIWholeSentenceTests: XCTestCase {
         XCTAssertEqual(keptAbove.y, 424)
     }
 
+    func testTrackerRecallFilteringNormalizesCasePunctuationAndCapsAfterFilter() {
+        var tracker = AIWholeSentenceTracker()
+        let generation = tracker.beginDebounce().generation
+        XCTAssertTrue(tracker.beginRequest(generation: generation))
+        XCTAssertTrue(tracker.registerRequestID(89, generation: generation))
+        let outcome = tracker.receiveFinal(
+            generation: generation,
+            requestID: 89,
+            status: AIWholeSentenceStreamEvent.statusOK,
+            text: #"{"candidates":["chrome","帆船。","翻窗","翻窗。","翻船","额外"]}"#,
+            excluding: ["chrome", "帆船"]
+        )
+        XCTAssertEqual(outcome, .suggested("翻窗"))
+        XCTAssertEqual(tracker.suggestions, ["翻窗", "翻船", "额外"])
+    }
+
+    func testTrackerRecallFinalFiltersLocalDuplicateCandidates() {
+        var tracker = AIWholeSentenceTracker()
+        let generation = tracker.beginDebounce().generation
+        XCTAssertTrue(tracker.beginRequest(generation: generation))
+        XCTAssertTrue(tracker.registerRequestID(88, generation: generation))
+        let outcome = tracker.receiveFinal(
+            generation: generation,
+            requestID: 88,
+            status: AIWholeSentenceStreamEvent.statusOK,
+            text: #"{"candidates":["翻窗","帆船","帆船","方窗"]}"#,
+            excluding: ["翻窗", "方窗"]
+        )
+        XCTAssertEqual(outcome, .suggested("帆船"))
+        XCTAssertEqual(tracker.suggestions, ["帆船"])
+        XCTAssertEqual(tracker.currentSuggestion, "帆船")
+    }
+
     @MainActor
     private func makeResponse(
         preedit: String,

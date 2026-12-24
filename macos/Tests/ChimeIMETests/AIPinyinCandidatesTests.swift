@@ -705,6 +705,76 @@ final class AIPinyinCandidatesTests: XCTestCase {
         XCTAssertFalse(structuredEligible(likelyEnglish, config: config6))
     }
 
+    func testResponseModeUsesRecallForShortWordsAndSentenceForLongInput() {
+        let shortWord = makeInput(
+            raw: "fan'chuang",
+            pinyin: "fan'chuang",
+            letters: 9,
+            tokens: 2
+        )
+        XCTAssertEqual(
+            AIWholeSentencePolicy.responseMode(input: shortWord, preedit: "fan'chuang"),
+            .recall
+        )
+        XCTAssertEqual(AIAutoMode.recall.badge, "✨ AI 召回")
+
+        let threeToken = makeInput(raw: "jisuanji", pinyin: "ji'suan'ji", letters: 8, tokens: 3)
+        XCTAssertEqual(
+            AIWholeSentencePolicy.responseMode(input: threeToken, preedit: "ji'suan'ji"),
+            .recall
+        )
+
+        let sentence = makeInput(
+            raw: "nihaoshijie",
+            pinyin: "ni'hao'shi'jie",
+            letters: 11,
+            tokens: 4
+        )
+        XCTAssertEqual(
+            AIWholeSentencePolicy.responseMode(input: sentence, preedit: "ni'hao'shi'jie"),
+            .sentence
+        )
+        XCTAssertEqual(AIAutoMode.sentence.badge, "✨ AI 整句")
+        XCTAssertEqual(
+            AIWholeSentencePolicy.responseMode(input: nil, preedit: "fan'chuang"),
+            .recall
+        )
+        XCTAssertEqual(
+            AIWholeSentencePolicy.responseMode(input: nil, preedit: "ni'hao'shi'jie"),
+            .sentence
+        )
+
+        let mixedTokens = [
+            AIInputTokenDTO(raw: "ji", pinyin: "ji", kind: "pinyin"),
+            AIInputTokenDTO(raw: "suan", pinyin: "suan", kind: "pinyin"),
+            AIInputTokenDTO(raw: "ji", pinyin: "ji", kind: "pinyin"),
+            AIInputTokenDTO(raw: "chrome", pinyin: "chrome", kind: "code", is_english: true),
+        ]
+        let mixedApostrophe = makeInput(
+            raw: "ji'suan'ji'chrome",
+            pinyin: "ji'suan'ji'chrome",
+            letters: 15,
+            tokens: 0,
+            tokensList: mixedTokens
+        )
+        let mixedCompact = makeInput(
+            raw: "jisuanjichrome",
+            pinyin: "jisuanjichrome",
+            letters: 15,
+            tokens: 0,
+            tokensList: mixedTokens
+        )
+        XCTAssertEqual(
+            AIWholeSentencePolicy.responseMode(
+                input: mixedApostrophe, preedit: "ji'suan'ji'chrome"),
+            .sentence
+        )
+        XCTAssertEqual(
+            AIWholeSentencePolicy.responseMode(input: mixedCompact, preedit: "jisuanjichrome"),
+            .sentence
+        )
+    }
+
     func testStructuredPolicyTypoCorrectedTranspositionTriggersBelowMinChars() {
         let config6 = makeConfig(minChars: 6)
         let typoShort = makeInput(
@@ -1651,6 +1721,29 @@ final class AIPinyinCandidatesTests: XCTestCase {
         XCTAssertEqual(panel.currentAISuggestionIndex, 1)
         panel.setAISuggestions(["甲", "乙"])
         XCTAssertEqual(panel.currentAISuggestionIndex, 0)
+    }
+
+    @MainActor
+    func testCandidatePanelShowsRecallBadgeForShortWordSuggestions() {
+        let panel = CandidatePanel.shared
+        panel.hide()
+        defer { resetPanel(panel) }
+        let caret = NSRect(x: 120, y: 240, width: 1, height: 18)
+        panel.update(response: makePanelResponse(), caretRect: caret)
+        panel.setAISuggestions(["帆船", "翻窗"], label: "✨ AI 召回")
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let labels = allSubviews(of: panel.contentView)
+            .compactMap { ($0 as? NSTextField)?.stringValue }
+        XCTAssertTrue(labels.contains("✨ AI 召回"))
+        XCTAssertFalse(labels.contains("✨ AI 整句"))
+        XCTAssertEqual(panel.currentAISuggestions, ["帆船", "翻窗"])
+
+        panel.setAISuggestions(["帆船"], label: "✨ AI 整句")
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let updated = allSubviews(of: panel.contentView)
+            .compactMap { ($0 as? NSTextField)?.stringValue }
+        XCTAssertTrue(updated.contains("✨ AI 整句"))
+        XCTAssertFalse(updated.contains("✨ AI 召回"))
     }
 
     @MainActor

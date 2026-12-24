@@ -120,6 +120,29 @@ Rules:
      order into the output.
 - Output only the converted Chinese candidates.";
 
+/// System prompt for supplemental short-word recall from Pinyin evidence.
+pub const PINYIN_RECALL_SYSTEM_PROMPT: &str =
+    "\
+You are Chime's Pinyin supplemental recall assistant. The user typed a short Pinyin word or \
+     phrase, and local IME candidates may be missing or ranking the wrong reading.
+Rules:
+- Output at most the requested number of lines; put the most likely intended short word first.
+- Output ONLY short Chinese word/phrase candidates (typically 1-4 characters for 1-3 syllables), \
+     one per line; no numbering, bullets, quotes, explanations, blank lines, Markdown fences, and \
+     no full-sentence or narrative expansion.
+- Recall plausible words that local candidates may be missing, including near-pronunciation \
+     confusions: an/ang, en/eng, in/ing, ian/iang, uan/uang, ue/ve, z/zh, c/ch, s/sh, n/l, f/h, \
+     r/l, and adjacent-key transpositions.
+- Candidate hints are local top candidates: do not simply repeat them; prefer plausible missing \
+     words, and when the input is a short word include at least one near-pronunciation \
+     alternative when it fits (for example, fan'chuang can recall 帆船 even when hints show \
+     翻窗/方窗). Weigh surrounding context > immutable tokens > candidate hints by rank/kind > \
+     enabled fuzzy rules > raw keys.
+- Preserve English words, code identifiers, numbers, URLs, and emails exactly as written.
+- For Shuangpin, do not read raw keys as full Pinyin; use meta.pinyin, meta.tokens, meta.hints, \
+     and meta.scheme.
+- Output only the recalled Chinese candidates.";
+
 /// Errors returned by config loading, validation, HTTP calls, or response parsing.
 #[derive(Debug, Error)]
 pub enum LlmError {
@@ -1079,7 +1102,7 @@ impl LlmClient {
         meta_json: Option<&str>,
         max_candidates: usize,
         extra_instruction: Option<&str>,
-        mut on_delta: impl FnMut(&str) -> bool,
+        on_delta: impl FnMut(&str) -> bool,
         should_cancel: impl Fn() -> bool,
     ) -> Result<Vec<String>, LlmError> {
         let messages = build_pinyin_candidates_messages(
@@ -1089,6 +1112,61 @@ impl LlmClient {
             max_candidates,
             extra_instruction,
         )?;
+        self.run_pinyin_candidate_stream(
+            messages,
+            max_candidates,
+            MAX_AI_PINYIN_CANDIDATES,
+            on_delta,
+            should_cancel,
+        )
+    }
+
+    /// Recalls supplemental short Chinese word/phrase candidates from Pinyin evidence using
+    /// cancellable SSE streaming.
+    ///
+    /// Same metadata, cancellation, candidate cap, lenient parsing, and reasoning-budget contract
+    /// as [`Self::convert_pinyin_candidates_stream_with_cancel`], but uses the short-word recall
+    /// prompt instead of whole-sentence generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError`] for empty input, HTTP/network failures, malformed stream chunks, or
+    /// no usable candidate lines.
+    #[allow(clippy::too_many_arguments)]
+    pub fn convert_pinyin_recall_stream_with_cancel(
+        &self,
+        pinyin: &str,
+        context: Option<&str>,
+        meta_json: Option<&str>,
+        max_candidates: usize,
+        extra_instruction: Option<&str>,
+        on_delta: impl FnMut(&str) -> bool,
+        should_cancel: impl Fn() -> bool,
+    ) -> Result<Vec<String>, LlmError> {
+        let messages = build_pinyin_recall_messages(
+            pinyin,
+            context,
+            meta_json,
+            max_candidates,
+            extra_instruction,
+        )?;
+        self.run_pinyin_candidate_stream(
+            messages,
+            max_candidates,
+            MAX_AI_RECALL_CANDIDATES,
+            on_delta,
+            should_cancel,
+        )
+    }
+
+    fn run_pinyin_candidate_stream(
+        &self,
+        messages: Vec<ChatMessage>,
+        max_candidates: usize,
+        max_allowed: usize,
+        mut on_delta: impl FnMut(&str) -> bool,
+        should_cancel: impl Fn() -> bool,
+    ) -> Result<Vec<String>, LlmError> {
         // Multi-candidate requests can trigger reasoning tokens on some models; ensure enough
         // completion budget remains for the actual candidate lines even if max_tokens is 512.
         let mut candidate_client = self.clone();
@@ -1101,7 +1179,7 @@ impl LlmClient {
             &mut on_delta,
             &should_cancel,
         )?;
-        parse_pinyin_candidates(&text, max_candidates)
+        parse_pinyin_candidates_with_cap(&text, max_candidates, max_allowed)
     }
 
     fn send_chat_request(
@@ -1315,15 +1393,23 @@ fn build_pinyin_messages(
 }
 
 const MAX_AI_PINYIN_CANDIDATES: usize = 3;
+/// Recall requests ask for a few extra lines so Swift can drop local-hint duplicates while
+/// still retaining up to three genuinely supplemental candidates.
+const MAX_AI_RECALL_CANDIDATES: usize = 5;
 const MAX_CANDIDATE_CHARS: usize = 500;
 /// Multi-candidate replies may include model reasoning tokens before the candidate lines.
 const CANDIDATES_MIN_MAX_TOKENS: u32 = 1024;
 
+#[cfg(test)]
 fn effective_candidate_limit(max_candidates: usize) -> usize {
+    effective_candidate_limit_for(max_candidates, MAX_AI_PINYIN_CANDIDATES)
+}
+
+fn effective_candidate_limit_for(max_candidates: usize, max_allowed: usize) -> usize {
     if max_candidates == 0 {
-        MAX_AI_PINYIN_CANDIDATES
+        max_allowed
     } else {
-        max_candidates.min(MAX_AI_PINYIN_CANDIDATES)
+        max_candidates.min(max_allowed)
     }
 }
 
@@ -1349,11 +1435,55 @@ pub(crate) fn build_pinyin_candidates_messages(
     max_candidates: usize,
     extra_instruction: Option<&str>,
 ) -> Result<Vec<ChatMessage>, LlmError> {
+    build_pinyin_messages_with_prompt(
+        PINYIN_CANDIDATES_SYSTEM_PROMPT,
+        pinyin,
+        context,
+        meta_json,
+        max_candidates,
+        extra_instruction,
+        MAX_AI_PINYIN_CANDIDATES,
+    )
+}
+
+/// Builds short-word recall messages with optional context, metadata evidence, and extra
+/// instruction.
+///
+/// # Errors
+///
+/// Returns [`LlmError::Config`] when `pinyin` is empty.
+pub(crate) fn build_pinyin_recall_messages(
+    pinyin: &str,
+    context: Option<&str>,
+    meta_json: Option<&str>,
+    max_candidates: usize,
+    extra_instruction: Option<&str>,
+) -> Result<Vec<ChatMessage>, LlmError> {
+    build_pinyin_messages_with_prompt(
+        PINYIN_RECALL_SYSTEM_PROMPT,
+        pinyin,
+        context,
+        meta_json,
+        max_candidates,
+        extra_instruction,
+        MAX_AI_RECALL_CANDIDATES,
+    )
+}
+
+fn build_pinyin_messages_with_prompt(
+    system_prompt: &str,
+    pinyin: &str,
+    context: Option<&str>,
+    meta_json: Option<&str>,
+    max_candidates: usize,
+    extra_instruction: Option<&str>,
+    max_allowed: usize,
+) -> Result<Vec<ChatMessage>, LlmError> {
     if pinyin.trim().is_empty() {
         return Err(LlmError::Config("pinyin input is empty".to_string()));
     }
     let pinyin = pinyin.trim();
-    let max = effective_candidate_limit(max_candidates);
+    let max = effective_candidate_limit_for(max_candidates, max_allowed);
     let mut user = format!("Max candidates: {max}\n\nPinyin input:\n{pinyin}");
     if let Some(context) = context.map(str::trim).filter(|value| !value.is_empty()) {
         user.push_str(
@@ -1374,7 +1504,7 @@ pub(crate) fn build_pinyin_candidates_messages(
         user.push_str(extra);
     }
     Ok(vec![
-        ChatMessage::new("system", PINYIN_CANDIDATES_SYSTEM_PROMPT),
+        ChatMessage::new("system", system_prompt),
         ChatMessage::new("user", user),
     ])
 }
@@ -1595,8 +1725,17 @@ fn push_candidate(candidates: &mut Vec<String>, seen: &mut Vec<String>, raw: &st
     candidates.push(candidate);
 }
 
+#[cfg(test)]
 fn parse_pinyin_candidates(raw: &str, max_candidates: usize) -> Result<Vec<String>, LlmError> {
-    let limit = effective_candidate_limit(max_candidates);
+    parse_pinyin_candidates_with_cap(raw, max_candidates, MAX_AI_PINYIN_CANDIDATES)
+}
+
+fn parse_pinyin_candidates_with_cap(
+    raw: &str,
+    max_candidates: usize,
+    max_allowed: usize,
+) -> Result<Vec<String>, LlmError> {
+    let limit = effective_candidate_limit_for(max_candidates, max_allowed);
     let mut candidates = Vec::new();
     let mut seen = Vec::new();
     if let Some(json_candidates) = try_parse_json_candidates(raw) {
@@ -2675,6 +2814,40 @@ mod tests {
         assert!(capped[1].content.contains("Max candidates: 3"));
         assert!(!capped[1].content.contains("{broken"));
         assert!(build_pinyin_candidates_messages("   ", None, None, 3, None).is_err());
+    }
+
+    #[test]
+    fn pinyin_recall_prompt_requires_short_word_candidates_and_fuzzy_rules() {
+        let meta = r#"{"raw":"fan'chuang","scheme":"full","pinyin":"fan'chuang"}"#;
+        let messages = build_pinyin_recall_messages(
+            "fan'chuang",
+            Some("上下文"),
+            Some(meta),
+            9,
+            Some("额外约束"),
+        )
+        .expect("recall messages");
+        assert_eq!(messages[0].content, PINYIN_RECALL_SYSTEM_PROMPT);
+        let user = &messages[1].content;
+        assert!(user.contains("Max candidates: 5"));
+        assert!(user.contains("fan'chuang"));
+        assert!(user.contains("上下文"));
+        assert!(user.contains(meta));
+        assert!(user.contains("额外约束"));
+        for needle in [
+            "short Chinese word",
+            "full-sentence",
+            "uan/uang",
+            "Preserve English",
+            "Shuangpin",
+            "adjacent-key",
+        ] {
+            assert!(
+                PINYIN_RECALL_SYSTEM_PROMPT.contains(needle),
+                "missing {needle}"
+            );
+        }
+        assert!(build_pinyin_recall_messages("   ", None, None, 3, None).is_err());
     }
 
     #[test]

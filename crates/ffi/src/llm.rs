@@ -1027,6 +1027,75 @@ pub unsafe extern "C" fn chime_llm_convert_pinyin_candidates_stream(
     })
 }
 
+/// Recalls up to five supplemental short Chinese word/phrase candidates asynchronously using
+/// SSE streaming callbacks.
+///
+/// Callback, cancellation, metadata, candidate cap, error-redaction, and final-event semantics
+/// match [`chime_llm_convert_pinyin_candidates_stream`], but the request uses the short-word
+/// recall prompt instead of whole-sentence generation. Returns the non-zero `request_id`, or `0`
+/// when `callback` is null.
+///
+/// # Safety
+///
+/// `pinyin`, `context`, `meta_json`, `extra_instruction`, and `config_path` must each be null or
+/// a valid NUL-terminated UTF-8 C string. `callback` must be null or remain callable until the
+/// final callback; `user_data` is passed through unchanged.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn chime_llm_convert_pinyin_recall_stream(
+    pinyin: *const c_char,
+    context: *const c_char,
+    meta_json: *const c_char,
+    max_candidates: u32,
+    extra_instruction: *const c_char,
+    config_path: *const c_char,
+    callback: Option<ChimeLlmStreamCallback>,
+    user_data: *mut c_void,
+) -> u64 {
+    let Some(callback) = callback else {
+        return 0;
+    };
+    let pinyin = unsafe { opt_cstr_string(pinyin) }.unwrap_or_default();
+    let context = unsafe { opt_cstr_string(context) };
+    let meta_json = unsafe { opt_cstr_string(meta_json) };
+    let limit = usize::try_from(max_candidates).unwrap_or(5);
+    let limit = if limit == 0 { 5 } else { limit.min(5) };
+    let extra_instruction = unsafe { opt_cstr_string(extra_instruction) };
+    let path = unsafe { resolve_config_path(config_path) };
+    start_stream_request(callback, user_data, move |request_id, request, sink| {
+        if pinyin.trim().is_empty() {
+            return StreamOutcome::error("拼音输入为空");
+        }
+        if request.is_cancelled() {
+            return StreamOutcome::cancelled(String::new());
+        }
+        let client = match load_enabled_client(&path) {
+            Ok(client) => client,
+            Err(err) => return StreamOutcome::error(friendly_error(&err, &path)),
+        };
+        let cancel_check = Arc::clone(&request);
+        let result = client.convert_pinyin_recall_stream_with_cancel(
+            &pinyin,
+            context.as_deref(),
+            meta_json.as_deref(),
+            limit,
+            extra_instruction.as_deref(),
+            |delta| {
+                if cancel_check.is_cancelled() {
+                    return false;
+                }
+                emit_stream_event(sink, request_id, STREAM_KIND_DELTA, STREAM_STATUS_OK, delta);
+                !cancel_check.is_cancelled()
+            },
+            || cancel_check.is_cancelled(),
+        );
+        match result {
+            Ok(candidates) => StreamOutcome::ok(encode_candidates_payload(&candidates)),
+            Err(err) => StreamOutcome::error(friendly_error(&err, &path)),
+        }
+    })
+}
+
 /// Converts pinyin asynchronously using SSE streaming callbacks with optional context and an
 /// extra instruction appended after the base prompt instruction.
 ///
@@ -2455,6 +2524,46 @@ mod tests {
         assert!(request.contains("额外约束"));
         assert!(request.contains("shorthand"));
         assert!(events.iter().all(|e| e.request_id == request_id));
+    }
+
+    #[test]
+    fn convert_pinyin_recall_stream_uses_recall_prompt_and_parses_candidates() {
+        const BODY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"1. 帆船\\n2. 翻窗\\n3. \
+                            方窗\"}}]}\n\ndata: [DONE]\n\n";
+        let (base_url, server) = mock_sse_server(BODY);
+        let (_dir, c_path) = temp_config(&format!(
+            "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"sk-test\"\n"
+        ));
+        let pinyin = CString::new("fan'chuang").expect("pinyin");
+        let meta = CString::new(r#"{"raw":"fan'chuang","scheme":"full"}"#).expect("meta");
+        let collector = StreamCollector::new(false);
+        let request_id = unsafe {
+            chime_llm_convert_pinyin_recall_stream(
+                pinyin.as_ptr(),
+                std::ptr::null(),
+                meta.as_ptr(),
+                0,
+                std::ptr::null(),
+                c_path.as_ptr(),
+                Some(collect_callback),
+                collector.user_data(),
+            )
+        };
+        assert_ne!(request_id, 0);
+        let events = collector.wait();
+        let request = server.join().expect("join");
+        let finals = final_events(&events);
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].request_id, request_id);
+        assert_eq!(finals[0].status, STREAM_STATUS_OK);
+        assert_eq!(
+            parse_candidates_final(finals[0]),
+            vec!["帆船", "翻窗", "方窗"]
+        );
+        assert!(request.contains("supplemental recall assistant"));
+        assert!(request.contains("short Chinese word"));
+        assert!(request.contains("Max candidates: 5"));
+        assert!(request.contains("fan'chuang"));
     }
 
     #[test]
