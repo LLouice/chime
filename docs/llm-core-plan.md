@@ -216,9 +216,11 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - 事件埋点：`AIWholeSentenceController` 新增 `os.Logger` category `ai-auto` 与脱敏事件（start_failed/final/cancelled，含 status/outcome/reason/candidates/elapsed_ms/letters/tokens/hint；不记文本/pinyin/key；取消在 `clear()`/generation bump 前记录）；`LLMRewriteController` 记录 action 的 cached/ok/error/cancelled（task/status/elapsed_ms/alternatives/reason）；`ChimeDiagnostics.classifyFailureReason` 将错误映射为 timeout/config/network/parse/empty/api/cancelled/error。
 - 测试：`DiagnosticsTests` 覆盖非允许字符回退、截断、30 条环、最近 8 条 summary、错误分类；Swift 全量 **183 tests / 0 failures**（新增 coreResponseAction 配置加载期 reschedule 单测）。
 - 性能基线（release `ChimeEngine::with_data_dir` 实际 support dir；normal+typo 共 243 次按键）：**mean 0.47ms / p50 0.28ms / p95 1.45ms / p99 2.09ms / max 4.10ms**；进程自动测量的 peak memory footprint 约 503 MB、max RSS 843 MB（mmap/资源加载口径，仅记录基线，暂不作硬门禁）。真实 endpoint 候选 probe 3/3 成功（0.8–3.6s）。
-- 真机冒烟（TextEdit + Terminal，AX 实测）：`womne`/`nhiao` 选出正确 TypoCorrected 候选，AI 行显示 `我们。`/`你好。`；Terminal 同样显示 `你好` + AI `1/3`。
+- 真机冒烟（TextEdit + Terminal + Safari，AX 实测）：`womne`/`nhiao` 选出正确 TypoCorrected 候选，AI 行显示 `我们。`/`你好。`；Terminal 同样显示 `你好` + AI `1/3`；Safari 本地 contenteditable `womne` → 候选 `1. 我们` + AI `1/3 我们走吧。`。VS Code 因首次启动 Release Notes/WeChat 抢焦点未完成，Chrome/Notes/微信/飞书仍待测。
+- 回滚与恢复：工作构建 `c222d4e4…`（commit `1417bbc` 经签名后 SHA）及迁移态配置已备份至 `backups/Chime-M3a-20261224.app`、`backups/config-m3a-20261224.toml`、`backups/llm-m3a-migrated-20261224.toml`、`backups/llm_profiles-m3a-migrated-20261224.json`。若新构建导致 Keychain/SecurityAgent 或输入异常：停 Chime → 用备份 app 覆盖 `~/Library/Input Methods/Chime.app` → 恢复对应配置 → 启动 → 切到 Chime 触发迁移/验证 `nihao` 与 `womne` AI → 切回 ABC。当前恢复后 active Keychain account `0590628B-…`；历史 account 待清理。
+- 签名/公证：本机 `security find-identity -v -p codesigning` 返回 **0 valid identities**，Developer ID/公证 blocked；当前仍为 ad-hoc 签名，更新后可能触发 Keychain ACL 提示（以备份恢复/迁移规避）。
 - 首键 AI 丢失修复：`AIWholeSentencePolicy.coreResponseAction` 新增 `configLoaded` 参数；配置尚未加载时对非空 preedit 返回 `.reschedule` 而非 `.clear`，从而进入 `schedule` 的 configRetry（`ensureLoaded` + 6s 重试），不再吞掉 fresh launch/Keychain migration 后首个组合；新增 policy 单测。
-- 已知未收口：Notes/Safari/Chrome/VS Code/微信/飞书与暗色/窄屏/大字号矩阵未跑；Developer ID/公证与历史 Keychain account 清理未做。
+- 已知未收口：Notes/Chrome/VS Code/微信/飞书与暗色/窄屏/大字号矩阵未跑；Developer ID/公证 blocked（0 identities）；历史 Keychain account 清理未做。当前安装的是已验证 `c222d4e4…`（`1417bbc`）；`db17253` 首键配置加载修复已在 `main`，待下次构建安装。
 - 待确认/后续清理：本轮 fresh migration 继续新增历史 account（当前 active 以 `llm.toml` 为准；历史 E2314DA9/052F2769/DC918119/07A48470/40FCD323/8D8E2666/906929FF/33E77D76/B1B477D7 等），解锁 Keychain 后用 `security delete-generic-password -s app.tyrchen.inputmethod.Chime.llm -a <旧 account>` 清理，勿删当前。
 
 ## 后续待办
