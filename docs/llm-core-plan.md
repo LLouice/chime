@@ -210,6 +210,16 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - 已知边界：双拼精确/模糊同音词可压过 pair-swap（`lupb` 完整词典下 top hint 非 TypoCorrected，AI typoOK 不触发）；跨音节 rescue 每次只探测一个相邻 swap（其余本地 swap 可由 DP 吸收）；`jintiawnomne` 等跨音节+本地组合已覆盖但多个跨音节 swap 未覆盖。
 - 待确认/后续清理：本轮多次 fresh migration 在 Keychain service `app.tyrchen.inputmethod.Chime.llm` 留下历史 account（E2314DA9…、052F2769…、DC918119…、07A48470…、40FCD323…、8D8E2666…、906929FF…、33E77D76… 等，最终生效 `B1B477D7-40B7-4A49-BC81-9D72FD2C4AC1`）；无害，解锁 Keychain 后用 `security delete-generic-password -s app.tyrchen.inputmethod.Chime.llm -a <旧 account>` 清理，勿删当前 account。
 
+## M3a 阶段性结果（2026-12-24，observed；未完成全宿主矩阵/签名）
+
+- 脱敏 AI 诊断：`ChimeDiagnostics` 新增 `recentAIEvents`（max 30）/`recordAIEvent(kind:fields:)`/`recentAIEventLines()`，字段只允许 `[A-Za-z0-9._:-]`，任何非允许字符（空格/CJK/标点）整体回退 `-`，截断 48；`buildDiagnosticSummary` 输出 `AI Events` 与最近 8 条；Settings 复制诊断/反馈自动包含。
+- 事件埋点：`AIWholeSentenceController` 新增 `os.Logger` category `ai-auto` 与脱敏事件（start_failed/final/cancelled，含 status/outcome/reason/candidates/elapsed_ms/letters/tokens/hint；不记文本/pinyin/key；取消在 `clear()`/generation bump 前记录）；`LLMRewriteController` 记录 action 的 cached/ok/error/cancelled（task/status/elapsed_ms/alternatives/reason）；`ChimeDiagnostics.classifyFailureReason` 将错误映射为 timeout/config/network/parse/empty/api/cancelled/error。
+- 测试：`DiagnosticsTests` 覆盖非允许字符回退、截断、30 条环、最近 8 条 summary、错误分类；Swift 全量 **182 tests / 0 failures**。
+- 性能基线（release `ChimeEngine::with_data_dir` 实际 support dir；normal+typo 共 243 次按键）：**mean 0.47ms / p50 0.28ms / p95 1.45ms / p99 2.09ms / max 4.10ms**；进程自动测量的 peak memory footprint 约 503 MB、max RSS 843 MB（mmap/资源加载口径，仅记录基线，暂不作硬门禁）。真实 endpoint 候选 probe 3/3 成功（0.8–3.6s）。
+- 真机冒烟（TextEdit + Terminal，AX 实测）：`womne`/`nhiao` 选出正确 TypoCorrected 候选，AI 行显示 `我们。`/`你好。`；Terminal 同样显示 `你好` + AI `1/3`。
+- 已知未收口：fresh launch 后首个 typo composition 偶发不出现 AI 行（再次输入/配置加载后恢复，待排查是否首轮 LLMSettings/Keychain/模型空响应）；Notes/Safari/Chrome/VS Code/微信/飞书与暗色/窄屏/大字号矩阵未跑；Developer ID/公证与历史 Keychain account 清理未做。
+- 待确认/后续清理：本轮 fresh migration 继续新增历史 account（当前 active 以 `llm.toml` 为准；历史 E2314DA9/052F2769/DC918119/07A48470/40FCD323/8D8E2666/906929FF/33E77D76/B1B477D7 等），解锁 Keychain 后用 `security delete-generic-password -s app.tyrchen.inputmethod.Chime.llm -a <旧 account>` 清理，勿删当前。
+
 ## 后续待办
 
 - 真机已补测 M1a/M1b/M2a/M2b1/M2d 主交互（Option+Return 胶囊/流式预览/备选循环/Enter 替换/Cmd+Z/Esc；`nihaoshijie` 自动整句 Tab；`nhsj` 多候选 `1/3→3/3` 切换/Tab/撤销；模糊 `zongguo`、混拼 `nihaosj`、混代码 `nihaochrome`、小鹤 `vsgo`）；仍待补测：M2a diff 颜色视觉、设置页多方案 Picker/复制/删除确认/名称编辑/损坏恢复、跨宿主（Chrome/Notes/Terminal）与暗色/窄屏视觉。
@@ -217,4 +227,4 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - M2 引入润色风格/解释模式、个人记忆、增量转换与更多识别能力；语音/多宿主深度打磨。
 - 引入更多识别/上下文能力，持续对标 UnimeType 产品特性。
 - M2d/M2e 后续：真实模型多候选质量评估/显式换一批、跨宿主/暗色/窄屏/双拼多方案真机回归、Keychain 全应用 ACL/自动更新权限策略；Shuangpin 同音歧义时评估是否扩大 TypoCorrected hint 选择（需避免 `nihao` 误触发）。
-- M3a 下一步（用户已确认优先做完 M2e 后推进）：真机宿主矩阵（Terminal/Notes/Safari/Chrome/VS Code/微信/飞书）+ 性能门禁（普通按键延迟、AI p50/p95、空响应率）+ 结构化 AI 诊断日志/脱敏导出 + Developer ID/公证与 Keychain 残留清理/回滚文档；随后 M3b UI 轮询与 M4 增量转换/个人记忆。
+- M3a 已阶段性落地（脱敏 AI 诊断/性能基线/TextEdit+Terminal 冒烟，见上）；剩余：真机宿主矩阵（Notes/Safari/Chrome/VS Code/微信/飞书、暗色/窄屏/大字号）+ AI 延迟/空响应率门禁 + fresh launch 首 typo AI 偶发丢失 + Developer ID/公证与 Keychain 残留清理/回滚文档；随后 M3b UI 轮询与 M4 增量转换/个人记忆。

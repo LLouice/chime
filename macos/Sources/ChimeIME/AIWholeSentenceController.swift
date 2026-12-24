@@ -2,6 +2,12 @@ import AppKit
 import CChimeFFI
 import Foundation
 import InputMethodKit
+import os
+
+private let aiWholeLog = Logger(
+    subsystem: "app.tyrchen.inputmethod.Chime",
+    category: "ai-auto"
+)
 
 /// Pure heuristics and context cleanup for the active-pinyin automatic AI whole-sentence
 /// suggestion. Kept free of AppKit/IMK state so every threshold and stripping rule is unit-testable.
@@ -592,6 +598,7 @@ public final class AIWholeSentenceController {
     /// Mirrored only so `deinit` can cancel a still-running FFI request without touching
     /// main-actor-only state.
     private nonisolated(unsafe) var requestIDForDeinit: UInt64 = 0
+    private var requestStartedAt: CFAbsoluteTime?
 
     private init() {}
 
@@ -652,6 +659,7 @@ public final class AIWholeSentenceController {
             preedit: preedit
         )
 
+        recordInFlightAutoCancellationIfNeeded()
         debounceTask?.cancel()
         debounceTask = nil
         let (generation, cancelledRequestID) = tracker.beginDebounce()
@@ -747,8 +755,34 @@ public final class AIWholeSentenceController {
         clear()
     }
 
+    /// Records an in-flight request cancellation before `tracker.clear()`/generation bump, since
+    /// the asynchronous FFI final callback will be ignored once the generation/session changes.
+    private func recordInFlightAutoCancellationIfNeeded() {
+        guard tracker.phase == .requesting, let session = activeSession else { return }
+        let elapsedMs =
+            requestStartedAt.map { Int(((CFAbsoluteTimeGetCurrent() - $0) * 1000).rounded()) } ?? 0
+        let candidateCount = tracker.suggestions.count
+        ChimeDiagnostics.shared.recordAIEvent(
+            kind: "auto",
+            fields: [
+                "status": "cancelled",
+                "outcome": "cancelled",
+                "reason": "cancelled",
+                "candidates": "\(candidateCount)",
+                "elapsed_ms": "\(elapsedMs)",
+                "letters": "\(session.aiInput?.pinyin_letters ?? 0)",
+                "tokens": "\(session.aiInput?.token_count ?? 0)",
+                "hint": session.aiInput?.hints.first?.kind ?? "none",
+            ]
+        )
+        aiWholeLog.info(
+            "AI auto status=cancelled outcome=cancelled elapsed_ms=\(elapsedMs, privacy: .public)"
+        )
+    }
+
     /// Cancels debounce/in-flight work, drops any suggestion, and removes the AI pill.
     public func clear() {
+        recordInFlightAutoCancellationIfNeeded()
         debounceTask?.cancel()
         debounceTask = nil
         configRetryTask?.cancel()
@@ -759,6 +793,7 @@ public final class AIWholeSentenceController {
             chime_llm_cancel(cancelledRequestID)
         }
         activeSession = nil
+        requestStartedAt = nil
         CandidatePanel.shared.setAISuggestions([])
         CandidatePanel.shared.onAcceptAISuggestion = nil
         CandidatePanel.shared.onSelectAISuggestion = nil
@@ -972,6 +1007,20 @@ public final class AIWholeSentenceController {
             }
         }
         if requestID == 0 {
+            ChimeDiagnostics.shared.recordAIEvent(
+                kind: "auto",
+                fields: [
+                    "status": "start_failed",
+                    "outcome": "failed",
+                    "reason": "start_failed",
+                    "candidates": "0",
+                    "elapsed_ms": "0",
+                    "letters": "\(session.aiInput?.pinyin_letters ?? 0)",
+                    "tokens": "\(session.aiInput?.token_count ?? 0)",
+                    "hint": session.aiInput?.hints.first?.kind ?? "none",
+                ]
+            )
+            aiWholeLog.info("AI auto status=start_failed")
             let finished = callbackContext.hasFinished
             if !finished, callbackContext.claimRelease() {
                 Unmanaged<AIWholeSentenceCallbackContext>.fromOpaque(raw).release()
@@ -981,6 +1030,7 @@ public final class AIWholeSentenceController {
         }
         if tracker.registerRequestID(requestID, generation: generation) {
             requestIDForDeinit = requestID
+            requestStartedAt = CFAbsoluteTimeGetCurrent()
         } else {
             chime_llm_cancel(requestID)
         }
@@ -1006,6 +1056,37 @@ public final class AIWholeSentenceController {
             requestID: event.requestID,
             status: event.status,
             text: event.text
+        )
+        let elapsedMs =
+            requestStartedAt.map { Int(((CFAbsoluteTimeGetCurrent() - $0) * 1000).rounded()) } ?? 0
+        let statusTag: String =
+            switch event.status {
+            case AIWholeSentenceStreamEvent.statusOK: "ok"
+            case AIWholeSentenceStreamEvent.statusCancelled: "cancelled"
+            default: "error"
+            }
+        let outcomeTag: String =
+            switch outcome {
+            case .ignored: "ignored"
+            case .failed: "failed"
+            case .suggested: "suggested"
+            }
+        let candidateCount = tracker.suggestions.count
+        var fields: [String: String] = [
+            "status": statusTag,
+            "outcome": outcomeTag,
+            "candidates": "\(candidateCount)",
+            "elapsed_ms": "\(elapsedMs)",
+            "letters": "\(session.aiInput?.pinyin_letters ?? 0)",
+            "tokens": "\(session.aiInput?.token_count ?? 0)",
+            "hint": session.aiInput?.hints.first?.kind ?? "none",
+        ]
+        if statusTag == "error" {
+            fields["reason"] = ChimeDiagnostics.classifyFailureReason(event.text)
+        }
+        ChimeDiagnostics.shared.recordAIEvent(kind: "auto", fields: fields)
+        aiWholeLog.info(
+            "AI auto status=\(statusTag, privacy: .public) outcome=\(outcomeTag, privacy: .public) candidates=\(candidateCount, privacy: .public) elapsed_ms=\(elapsedMs, privacy: .public)"
         )
         switch outcome {
         case .ignored:

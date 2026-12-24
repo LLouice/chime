@@ -1,6 +1,6 @@
 import AppKit
-import Carbon
 import CChimeFFI
+import Carbon
 import Foundation
 import InputMethodKit
 
@@ -21,7 +21,8 @@ public struct ChimeSurroundingRange: Equatable, Sendable {
         guard selection.location != NSNotFound else {
             return nil
         }
-        let safeSelLen = (selection.length == NSNotFound || selection.length < 0) ? 0 : selection.length
+        let safeSelLen =
+            (selection.length == NSNotFound || selection.length < 0) ? 0 : selection.length
         let hasKnownDocLen = documentLength.map { $0 != NSNotFound && $0 >= 0 } ?? false
         let docLen = hasKnownDocLen ? (documentLength ?? 0) : Int.max
 
@@ -60,8 +61,8 @@ public struct ChimeSurroundingRange: Equatable, Sendable {
     }
 }
 
-private extension Int {
-    func saturatingAdd(_ other: Int) -> Int {
+extension Int {
+    fileprivate func saturatingAdd(_ other: Int) -> Int {
         let (result, overflow) = self.addingReportingOverflow(other)
         return overflow ? Int.max : result
     }
@@ -77,8 +78,10 @@ public final class ChimeDiagnostics: @unchecked Sendable {
 
     private let lock = NSLock()
     private var recentEvents: [String] = []
+    private var recentAIEvents: [String] = []
     private var lastClientBundleId: String = ""
     private let maxEvents = 20
+    private let maxAIEvents = 30
 
     private init() {}
 
@@ -90,7 +93,8 @@ public final class ChimeDiagnostics: @unchecked Sendable {
     }
 
     public func recordIMKException(api: String, bundleId: String, error: NSError?) {
-        let name = (error?.userInfo["NSExceptionName"] as? String)
+        let name =
+            (error?.userInfo["NSExceptionName"] as? String)
             ?? error?.localizedDescription
             ?? "NSException"
         let bundle = bundleId.isEmpty ? "unknown" : bundleId
@@ -111,6 +115,83 @@ public final class ChimeDiagnostics: @unchecked Sendable {
         return snapshot
     }
 
+    /// Records a privacy-safe AI event (status, timings, counts, enum names only).
+    ///
+    /// Callers must not pass typed text, pinyin, prompts, or API keys. Values are sanitized to a
+    /// conservative ASCII token alphabet and truncated so diagnostics exports stay small and
+    /// cannot accidentally leak CJK content if a future caller passes a text field.
+    public func recordAIEvent(kind: String, fields: [String: String]) {
+        let cleanKind = sanitizeToken(kind, fallback: "ai", maxLength: 24)
+        let detail =
+            fields
+            .sorted { $0.key < $1.key }
+            .map {
+                "\(sanitizeToken($0.key, fallback: "field", maxLength: 24))=\(sanitizeToken($0.value, fallback: "-", maxLength: 48))"
+            }
+            .joined(separator: " ")
+        let entry = "\(isoTimestamp()) \(cleanKind) \(detail)"
+        lock.lock()
+        recentAIEvents.append(entry)
+        if recentAIEvents.count > maxAIEvents {
+            recentAIEvents.removeFirst(recentAIEvents.count - maxAIEvents)
+        }
+        lock.unlock()
+    }
+
+    public func recentAIEventLines() -> [String] {
+        lock.lock()
+        let snapshot = recentAIEvents
+        lock.unlock()
+        return snapshot
+    }
+
+    /// Clears AI events; used by diagnostics tests for deterministic ring assertions.
+    func resetAIEventsForTesting() {
+        lock.lock()
+        recentAIEvents.removeAll(keepingCapacity: true)
+        lock.unlock()
+    }
+
+    /// Classifies an error message into a small privacy-safe ASCII code.
+    public static func classifyFailureReason(_ message: String) -> String {
+        let lower = message.lowercased()
+        if lower.contains("timeout") || lower.contains("timed out") || lower.contains("超时") {
+            return "timeout"
+        }
+        if lower.contains("cancel") || lower.contains("取消") {
+            return "cancelled"
+        }
+        if lower.contains("config") || lower.contains("配置") || lower.contains("api_key") {
+            return "config"
+        }
+        if lower.contains("network") || lower.contains("dns") || lower.contains("connection")
+            || lower.contains("连接")
+        {
+            return "network"
+        }
+        if lower.contains("parse") || lower.contains("json") {
+            return "parse"
+        }
+        if lower.contains("empty") || lower.contains("空") {
+            return "empty"
+        }
+        if lower.contains("api") || lower.contains("http") || lower.contains("401")
+            || lower.contains("403") || lower.contains("500")
+        {
+            return "api"
+        }
+        return "error"
+    }
+
+    private func sanitizeToken(_ value: String, fallback: String, maxLength: Int) -> String {
+        let allowed = CharacterSet(
+            charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-")
+        guard !value.isEmpty, value.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            return fallback
+        }
+        return String(value.prefix(maxLength))
+    }
+
     public func currentClientBundleId() -> String {
         lock.lock()
         let bid = lastClientBundleId
@@ -127,17 +208,19 @@ public final class ChimeDiagnostics: @unchecked Sendable {
         let buildVer = (info["CFBundleVersion"] as? String) ?? "0"
         let osVer = ProcessInfo.processInfo.operatingSystemVersionString
         #if arch(arm64)
-        let arch = "arm64 (Apple Silicon)"
+            let arch = "arm64 (Apple Silicon)"
         #else
-        let arch = "x86_64"
+            let arch = "x86_64"
         #endif
         let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         let lastBundle = currentClientBundleId()
-        let activeApp = !lastBundle.isEmpty ? lastBundle : (frontBundle.isEmpty ? "unknown" : frontBundle)
+        let activeApp =
+            !lastBundle.isEmpty ? lastBundle : (frontBundle.isEmpty ? "unknown" : frontBundle)
         let cfg = ChimeEngineBridge.shared.currentConfig
         let isEng = ChimeEngineBridge.shared.isInlineEnglish(controllerKey: nil)
         let secureActive = IsSecureEventInputEnabled()
         let events = recentEventLines()
+        let aiEvents = recentAIEventLines()
 
         var lines: [String] = [
             "Chime: v\(shortVer) (Build \(buildVer))",
@@ -146,7 +229,14 @@ public final class ChimeDiagnostics: @unchecked Sendable {
             "Mode: \(isEng ? "Inline English (En)" : "Chinese (中)") · Scheme: \(cfg.scheme) · Pangu: \(cfg.pangu_spacing)",
             "SecureEventInput: \(secureActive)",
             "IMK Guards Caught: \(events.count)",
+            "AI Events: \(aiEvents.count)",
         ]
+        if !aiEvents.isEmpty {
+            lines.append("Recent AI Events:")
+            for ev in aiEvents.suffix(8) {
+                lines.append("  - \(ev)")
+            }
+        }
         if !events.isEmpty {
             lines.append("Recent IMK Events:")
             for ev in events.suffix(8) {
@@ -160,14 +250,14 @@ public final class ChimeDiagnostics: @unchecked Sendable {
     public static func buildFeedbackURL(diagnosticSummary: String) -> URL? {
         var comps = URLComponents(string: issuesNewBaseURL)
         let body = """
-        ### 问题描述
-        （请简述遇到的问题、涉及的软件名称以及复现步骤）
+            ### 问题描述
+            （请简述遇到的问题、涉及的软件名称以及复现步骤）
 
-        ### 环境诊断信息（由 Chime 自动生成，不含任何输入内容）
-        ```text
-        \(diagnosticSummary)
-        ```
-        """
+            ### 环境诊断信息（由 Chime 自动生成，不含任何输入内容）
+            ```text
+            \(diagnosticSummary)
+            ```
+            """
         comps?.queryItems = [
             URLQueryItem(name: "title", value: "[反馈] "),
             URLQueryItem(name: "body", value: body),
@@ -178,7 +268,8 @@ public final class ChimeDiagnostics: @unchecked Sendable {
     @MainActor
     public func openFeedbackPage() {
         let summary = buildDiagnosticSummary()
-        let url = Self.buildFeedbackURL(diagnosticSummary: summary)
+        let url =
+            Self.buildFeedbackURL(diagnosticSummary: summary)
             ?? URL(string: Self.issuesNewBaseURL)
         if let url {
             NSWorkspace.shared.open(url)
@@ -207,9 +298,10 @@ enum ChimeSafeIMK {
     private static func bundleId(of client: IMKTextInput) -> String {
         var result = ""
         var err: NSError?
-        _ = chime_objc_try({
-            result = client.bundleIdentifier() ?? ""
-        }, &err)
+        _ = chime_objc_try(
+            {
+                result = client.bundleIdentifier() ?? ""
+            }, &err)
         return result
     }
 
@@ -220,9 +312,11 @@ enum ChimeSafeIMK {
     static func safeSelectedRange(of client: IMKTextInput) -> NSRange {
         var range = NSRange(location: NSNotFound, length: 0)
         var err: NSError?
-        if !chime_objc_try({
-            range = client.selectedRange()
-        }, &err) {
+        if !chime_objc_try(
+            {
+                range = client.selectedRange()
+            }, &err)
+        {
             ChimeDiagnostics.shared.recordIMKException(
                 api: "selectedRange",
                 bundleId: bundleId(of: client),
@@ -236,9 +330,11 @@ enum ChimeSafeIMK {
     static func safeMarkedRange(of client: IMKTextInput) -> NSRange {
         var range = NSRange(location: NSNotFound, length: 0)
         var err: NSError?
-        if !chime_objc_try({
-            range = client.markedRange()
-        }, &err) {
+        if !chime_objc_try(
+            {
+                range = client.markedRange()
+            }, &err)
+        {
             ChimeDiagnostics.shared.recordIMKException(
                 api: "markedRange",
                 bundleId: bundleId(of: client),
@@ -252,9 +348,11 @@ enum ChimeSafeIMK {
     static func safeDocumentLength(of client: IMKTextInput) -> Int? {
         var length = NSNotFound
         var err: NSError?
-        if !chime_objc_try({
-            length = client.length()
-        }, &err) {
+        if !chime_objc_try(
+            {
+                length = client.length()
+            }, &err)
+        {
             ChimeDiagnostics.shared.recordIMKException(
                 api: "length",
                 bundleId: bundleId(of: client),
@@ -269,9 +367,11 @@ enum ChimeSafeIMK {
         guard range.location != NSNotFound, range.length > 0 else { return nil }
         var text: String?
         var err: NSError?
-        if !chime_objc_try({
-            text = client.attributedSubstring(from: range)?.string
-        }, &err) {
+        if !chime_objc_try(
+            {
+                text = client.attributedSubstring(from: range)?.string
+            }, &err)
+        {
             ChimeDiagnostics.shared.recordIMKException(
                 api: "attributedSubstring",
                 bundleId: bundleId(of: client),
@@ -286,9 +386,11 @@ enum ChimeSafeIMK {
         guard characterIndex >= 0, characterIndex != NSNotFound else { return nil }
         var rect = NSRect.zero
         var err: NSError?
-        if !chime_objc_try({
-            _ = client.attributes(forCharacterIndex: characterIndex, lineHeightRectangle: &rect)
-        }, &err) {
+        if !chime_objc_try(
+            {
+                _ = client.attributes(forCharacterIndex: characterIndex, lineHeightRectangle: &rect)
+            }, &err)
+        {
             ChimeDiagnostics.shared.recordIMKException(
                 api: "attributesForCharacterIndex",
                 bundleId: bundleId(of: client),
@@ -301,9 +403,11 @@ enum ChimeSafeIMK {
 
     static func safeOverrideKeyboard(of client: IMKTextInput, layoutId: String) {
         var err: NSError?
-        if !chime_objc_try({
-            client.overrideKeyboard(withKeyboardNamed: layoutId)
-        }, &err) {
+        if !chime_objc_try(
+            {
+                client.overrideKeyboard(withKeyboardNamed: layoutId)
+            }, &err)
+        {
             ChimeDiagnostics.shared.recordIMKException(
                 api: "overrideKeyboard",
                 bundleId: bundleId(of: client),
@@ -318,9 +422,11 @@ enum ChimeSafeIMK {
         into client: IMKTextInput
     ) {
         var err: NSError?
-        if !chime_objc_try({
-            client.insertText(text, replacementRange: replacementRange)
-        }, &err) {
+        if !chime_objc_try(
+            {
+                client.insertText(text, replacementRange: replacementRange)
+            }, &err)
+        {
             ChimeDiagnostics.shared.recordIMKException(
                 api: "insertText",
                 bundleId: bundleId(of: client),
@@ -336,13 +442,15 @@ enum ChimeSafeIMK {
         into client: IMKTextInput
     ) {
         var err: NSError?
-        if !chime_objc_try({
-            client.setMarkedText(
-                string,
-                selectionRange: selectionRange,
-                replacementRange: replacementRange
-            )
-        }, &err) {
+        if !chime_objc_try(
+            {
+                client.setMarkedText(
+                    string,
+                    selectionRange: selectionRange,
+                    replacementRange: replacementRange
+                )
+            }, &err)
+        {
             ChimeDiagnostics.shared.recordIMKException(
                 api: "setMarkedText",
                 bundleId: bundleId(of: client),
@@ -353,18 +461,22 @@ enum ChimeSafeIMK {
 
     /// Reads surrounding left/right context from `client` strictly within `[0, client.length()]`
     /// and fully isolated against ObjC exceptions.
-    static func safeReadSurroundingContext(of client: IMKTextInput) -> (left: String, right: String)? {
+    static func safeReadSurroundingContext(of client: IMKTextInput) -> (
+        left: String, right: String
+    )? {
         let sel = safeSelectedRange(of: client)
         let docLen = safeDocumentLength(of: client)
-        guard let plan = ChimeSurroundingRange.compute(selection: sel, documentLength: docLen) else {
+        guard let plan = ChimeSurroundingRange.compute(selection: sel, documentLength: docLen)
+        else {
             return nil
         }
-        let rightText = plan.rightRange.flatMap { safeAttributedSubstring(of: client, range: $0) } ?? ""
+        let rightText =
+            plan.rightRange.flatMap { safeAttributedSubstring(of: client, range: $0) } ?? ""
         if plan.clearLeftContext {
             return ("", rightText)
         }
         if let leftRange = plan.leftRange,
-           let leftText = safeAttributedSubstring(of: client, range: leftRange)
+            let leftText = safeAttributedSubstring(of: client, range: leftRange)
         {
             return (leftText, rightText)
         }

@@ -457,8 +457,9 @@ public final class LLMRewriteController {
         let attempt = state.beginAttempt()
         var alternatives: [String] = []
         if let firstCached = cachedAlternatives.first,
-           let transition = state.finish(text: firstCached, attempt: attempt),
-           case .completed = transition {
+            let transition = state.finish(text: firstCached, attempt: attempt),
+            case .completed = transition
+        {
             alternatives = cachedAlternatives
         }
         let initialSelection = ChimeSafeIMK.safeSelectedRange(of: client)
@@ -506,6 +507,12 @@ public final class LLMRewriteController {
         if let firstCached = alternatives.first {
             panel.showAlternative(text: firstCached, elapsedMs: 0)
             panel.setAlternativePosition(current: 1, total: alternatives.count)
+            recordActionDiagnostics(
+                task: task,
+                status: "cached",
+                elapsedMs: 0,
+                alternatives: alternatives.count
+            )
             llmRewriteLog.info(
                 "AI \(task.rawValue, privacy: .public) reused cached alternative 1/\(alternatives.count, privacy: .public)"
             )
@@ -585,6 +592,7 @@ public final class LLMRewriteController {
 
     private func stopActiveRequest() {
         guard let session = activeSession else { return }
+        recordInFlightCancellationIfNeeded(session)
         if !session.state.isTerminal, session.state.requestID != 0 {
             chime_llm_cancel(session.state.requestID)
         }
@@ -600,6 +608,7 @@ public final class LLMRewriteController {
         guard let session = activeSession else { return }
         // A voice rewrite session may have reused the shared panel; leave it untouched.
         guard !RewritePreviewPanel.shared.showsVoiceActions else { return }
+        recordInFlightCancellationIfNeeded(session)
         if !session.state.isTerminal, session.state.requestID != 0 {
             chime_llm_cancel(session.state.requestID)
         }
@@ -630,9 +639,9 @@ public final class LLMRewriteController {
     private func flushPendingStream(sessionID: UUID, attempt: Int) {
         streamFlushTask = nil
         guard let session = activeSession,
-              session.id == sessionID,
-              session.state.currentAttempt == attempt,
-              !session.state.isTerminal
+            session.id == sessionID,
+            session.state.currentAttempt == attempt,
+            !session.state.isTerminal
         else { return }
         let now = CFAbsoluteTimeGetCurrent()
         if let text = streamThrottle.flushPending(at: now) {
@@ -650,12 +659,14 @@ public final class LLMRewriteController {
     /// Action-hotkey / panel-button entry: select the next cached alternative or request a fresh
     /// one. Returns false when no AI preview session is active (e.g. voice preview panels).
     public func handleCycleHotkey() -> Bool {
-        guard Self.shouldHandleCycleHotkey(
-            previewVisible: RewritePreviewPanel.shared.isVisible,
-            showsVoiceActions: RewritePreviewPanel.shared.showsVoiceActions,
-            hotkeyEligible: true,
-            hasActiveSession: activeSession != nil
-        ), let session = activeSession else {
+        guard
+            Self.shouldHandleCycleHotkey(
+                previewVisible: RewritePreviewPanel.shared.isVisible,
+                showsVoiceActions: RewritePreviewPanel.shared.showsVoiceActions,
+                hotkeyEligible: true,
+                hasActiveSession: activeSession != nil
+            ), let session = activeSession
+        else {
             return false
         }
         cycleAlternative(id: session.id)
@@ -691,6 +702,7 @@ public final class LLMRewriteController {
     /// Cancels any in-flight request and starts a fresh attempt, preserving cached alternatives.
     private func requestNewAlternativeAttempt(id: UUID) {
         guard var session = activeSession, session.id == id else { return }
+        recordInFlightCancellationIfNeeded(session)
         if !session.state.isTerminal, session.state.requestID != 0 {
             chime_llm_cancel(session.state.requestID)
         }
@@ -702,14 +714,16 @@ public final class LLMRewriteController {
         session.startedAt = CFAbsoluteTimeGetCurrent()
         activeSession = session
 
-        let statusText = session.alternatives.isEmpty
+        let statusText =
+            session.alternatives.isEmpty
             ? session.task.statusText
             : "正在生成新备选…"
         RewritePreviewPanel.shared.beginRetry(statusText: statusText)
         startAttempt(sessionID: id, attempt: attempt)
     }
 
-    private func handleStreamStarted(_ result: LLMStreamStartResult, sessionID: UUID, attempt: Int) {
+    private func handleStreamStarted(_ result: LLMStreamStartResult, sessionID: UUID, attempt: Int)
+    {
         guard var session = activeSession, session.id == sessionID else {
             if result.requestID != 0 {
                 chime_llm_cancel(result.requestID)
@@ -767,6 +781,37 @@ public final class LLMRewriteController {
         }
     }
 
+    private func recordActionDiagnostics(
+        task: LLMTask,
+        status: String,
+        elapsedMs: UInt64,
+        alternatives: Int,
+        reason: String? = nil
+    ) {
+        var fields: [String: String] = [
+            "task": task.rawValue,
+            "status": status,
+            "elapsed_ms": "\(elapsedMs)",
+            "alternatives": "\(alternatives)",
+        ]
+        if let reason {
+            fields["reason"] = reason
+        }
+        ChimeDiagnostics.shared.recordAIEvent(kind: "action", fields: fields)
+    }
+
+    /// Records a cancellation only while the action request is still in flight.
+    private func recordInFlightCancellationIfNeeded(_ session: ActiveSession) {
+        guard !session.state.isTerminal else { return }
+        recordActionDiagnostics(
+            task: session.task,
+            status: "cancelled",
+            elapsedMs: Self.elapsedMs(since: session.startedAt),
+            alternatives: session.alternatives.count,
+            reason: "cancelled"
+        )
+    }
+
     private func apply(_ transition: LLMRewriteTransition, session: ActiveSession) {
         let elapsedMs = Self.elapsedMs(since: session.startedAt)
         switch transition {
@@ -781,6 +826,13 @@ public final class LLMRewriteController {
         case .failed(let message):
             resetStreamThrottle()
             activeTask = nil
+            recordActionDiagnostics(
+                task: session.task,
+                status: "error",
+                elapsedMs: elapsedMs,
+                alternatives: session.alternatives.count,
+                reason: ChimeDiagnostics.classifyFailureReason(message)
+            )
             llmRewriteLog.info(
                 "AI \(session.task.rawValue, privacy: .public) failed: \(message, privacy: .public)"
             )
@@ -792,6 +844,13 @@ public final class LLMRewriteController {
         case .cancelled:
             resetStreamThrottle()
             activeTask = nil
+            recordActionDiagnostics(
+                task: session.task,
+                status: "cancelled",
+                elapsedMs: elapsedMs,
+                alternatives: session.alternatives.count,
+                reason: "cancelled"
+            )
             llmRewriteLog.info("AI \(session.task.rawValue, privacy: .public) cancelled")
             RewritePreviewPanel.shared.showError(
                 "AI 请求已取消",
@@ -821,14 +880,16 @@ public final class LLMRewriteController {
             of: session.client,
             range: session.originalRange
         )?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if currentSelection == session.initialSelectionRange && currentText == session.originalText {
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        if currentSelection == session.initialSelectionRange && currentText == session.originalText
+        {
             ChimeSafeIMK.safeInsertText(
                 finalText,
                 replacementRange: session.originalRange,
                 into: session.client
             )
-            StatusToastPanel.shared.show(badge: session.task.appliedBadge, caretRect: session.anchorCaret)
+            StatusToastPanel.shared.show(
+                badge: session.task.appliedBadge, caretRect: session.anchorCaret)
             llmRewriteLog.info(
                 "AI \(session.task.rawValue, privacy: .public) applied (\(finalText.utf16.count, privacy: .public) utf16)"
             )
@@ -845,6 +906,7 @@ public final class LLMRewriteController {
     /// Esc: cancel the pending request and dismiss without touching the host document.
     private func cancel(id: UUID) {
         guard let session = activeSession, session.id == id else { return }
+        recordInFlightCancellationIfNeeded(session)
         if !session.state.isTerminal, session.state.requestID != 0 {
             chime_llm_cancel(session.state.requestID)
         }
@@ -868,7 +930,8 @@ public final class LLMRewriteController {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         RewritePreviewPanel.shared.dismiss()
-        StatusToastPanel.shared.show(badge: session.task.copiedBadge, caretRect: session.anchorCaret)
+        StatusToastPanel.shared.show(
+            badge: session.task.copiedBadge, caretRect: session.anchorCaret)
     }
 
     // MARK: - Non-streaming completion
@@ -886,6 +949,12 @@ public final class LLMRewriteController {
         let panel = RewritePreviewPanel.shared
         panel.markCompletedRemote(finalText: text, elapsedMs: elapsedMs)
         panel.setAlternativePosition(current: 1, total: session.alternatives.count)
+        recordActionDiagnostics(
+            task: session.task,
+            status: "ok",
+            elapsedMs: elapsedMs,
+            alternatives: session.alternatives.count
+        )
         llmRewriteLog.info(
             "AI \(session.task.rawValue, privacy: .public) completed (\(text.utf16.count, privacy: .public) utf16, \(elapsedMs, privacy: .public) ms, alternatives \(session.alternatives.count, privacy: .public))"
         )
@@ -896,17 +965,24 @@ public final class LLMRewriteController {
         switch outcome {
         case .success(let text, let elapsedMs):
             guard let transition = session.state.finish(text: text, attempt: attempt),
-                  case .completed(let finalText) = transition
+                case .completed(let finalText) = transition
             else { return }
             activeSession = session
             didComplete(text: finalText, elapsedMs: elapsedMs, sessionID: sessionID)
         case .failure(let message, let elapsedMs):
             guard let transition = session.state.fail(message: message, attempt: attempt),
-                  case .failed(let finalMessage) = transition
+                case .failed(let finalMessage) = transition
             else { return }
             activeSession = session
             activeTask = nil
             resetStreamThrottle()
+            recordActionDiagnostics(
+                task: session.task,
+                status: "error",
+                elapsedMs: elapsedMs,
+                alternatives: session.alternatives.count,
+                reason: ChimeDiagnostics.classifyFailureReason(finalMessage)
+            )
             llmRewriteLog.info(
                 "AI \(session.task.rawValue, privacy: .public) failed: \(finalMessage, privacy: .public)"
             )
@@ -996,7 +1072,8 @@ public final class LLMRewriteController {
                 }
                 if let baseInstruction {
                     return baseInstruction.withCString { instructionC in
-                        chime_llm_apply_stream(taskC, textC, instructionC, nil, llmStreamCallback, raw)
+                        chime_llm_apply_stream(
+                            taskC, textC, instructionC, nil, llmStreamCallback, raw)
                     }
                 }
                 return chime_llm_apply_stream(taskC, textC, nil, nil, llmStreamCallback, raw)
@@ -1009,7 +1086,8 @@ public final class LLMRewriteController {
             }
             return LLMStreamStartResult(requestID: 0, finishedSynchronously: finished)
         }
-        return LLMStreamStartResult(requestID: requestID, finishedSynchronously: context.hasFinished)
+        return LLMStreamStartResult(
+            requestID: requestID, finishedSynchronously: context.hasFinished)
     }
 
     /// Runs status + task FFI off the main thread (non-streaming fallback). The API key stays
