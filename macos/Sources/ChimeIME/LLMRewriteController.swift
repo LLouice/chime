@@ -883,6 +883,12 @@ public final class LLMRewriteController {
         .trimmingCharacters(in: .whitespacesAndNewlines)
         if currentSelection == session.initialSelectionRange && currentText == session.originalText
         {
+            ChimeEngineBridge.shared.recordAIAction(
+                appBundleId: ChimeSafeIMK.safeBundleIdentifier(of: session.client),
+                modality: session.task.rawValue,
+                originalText: session.originalText,
+                finalText: finalText
+            )
             ChimeSafeIMK.safeInsertText(
                 finalText,
                 replacementRange: session.originalRange,

@@ -1,7 +1,7 @@
 import AppKit
 import ApplicationServices
-import Carbon
 import CChimeFFI
+import Carbon
 import Foundation
 import InputMethodKit
 import os
@@ -344,16 +344,27 @@ public struct ChimeVoiceConfigDTO: Codable, Sendable, Equatable {
         let d = Self.default
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
         self.hotkey = try c.decodeIfPresent(String.self, forKey: .hotkey) ?? d.hotkey
-        self.trigger_mode = try c.decodeIfPresent(String.self, forKey: .trigger_mode) ?? d.trigger_mode
-        self.live_preview = try c.decodeIfPresent(Bool.self, forKey: .live_preview) ?? d.live_preview
-        self.context_biasing = try c.decodeIfPresent(Bool.self, forKey: .context_biasing) ?? d.context_biasing
-        self.max_record_secs = try c.decodeIfPresent(UInt64.self, forKey: .max_record_secs) ?? d.max_record_secs
-        self.output_style = try c.decodeIfPresent(String.self, forKey: .output_style) ?? d.output_style
-        self.custom_fillers = try c.decodeIfPresent(String.self, forKey: .custom_fillers) ?? d.custom_fillers
+        self.trigger_mode =
+            try c.decodeIfPresent(String.self, forKey: .trigger_mode) ?? d.trigger_mode
+        self.live_preview =
+            try c.decodeIfPresent(Bool.self, forKey: .live_preview) ?? d.live_preview
+        self.context_biasing =
+            try c.decodeIfPresent(Bool.self, forKey: .context_biasing) ?? d.context_biasing
+        self.max_record_secs =
+            try c.decodeIfPresent(UInt64.self, forKey: .max_record_secs) ?? d.max_record_secs
+        self.output_style =
+            try c.decodeIfPresent(String.self, forKey: .output_style) ?? d.output_style
+        self.custom_fillers =
+            try c.decodeIfPresent(String.self, forKey: .custom_fillers) ?? d.custom_fillers
         self.debug_mode = try c.decodeIfPresent(Bool.self, forKey: .debug_mode) ?? d.debug_mode
-        self.allow_clipboard_fallback = try c.decodeIfPresent(Bool.self, forKey: .allow_clipboard_fallback) ?? d.allow_clipboard_fallback
-        self.auto_unload_idle = try c.decodeIfPresent(Bool.self, forKey: .auto_unload_idle) ?? d.auto_unload_idle
-        self.idle_unload_minutes = try c.decodeIfPresent(UInt64.self, forKey: .idle_unload_minutes) ?? d.idle_unload_minutes
+        self.allow_clipboard_fallback =
+            try c.decodeIfPresent(Bool.self, forKey: .allow_clipboard_fallback)
+            ?? d.allow_clipboard_fallback
+        self.auto_unload_idle =
+            try c.decodeIfPresent(Bool.self, forKey: .auto_unload_idle) ?? d.auto_unload_idle
+        self.idle_unload_minutes =
+            try c.decodeIfPresent(UInt64.self, forKey: .idle_unload_minutes)
+            ?? d.idle_unload_minutes
     }
 }
 
@@ -524,40 +535,66 @@ public struct ChimeConfigDTO: Codable, Sendable, Equatable {
         self.scheme = try c.decodeIfPresent(String.self, forKey: .scheme) ?? "full"
         self.fuzzy = try c.decodeIfPresent(ChimeFuzzyDTO.self, forKey: .fuzzy) ?? .default
         self.pangu_spacing = try c.decodeIfPresent(Bool.self, forKey: .pangu_spacing) ?? true
-        self.chinese_punctuation = try c.decodeIfPresent(Bool.self, forKey: .chinese_punctuation) ?? true
-        self.english_toggle_key = try c.decodeIfPresent(String.self, forKey: .english_toggle_key) ?? "both_shift"
-        self.shift_commit_mode = try c.decodeIfPresent(String.self, forKey: .shift_commit_mode) ?? "commit_and_toggle"
-        self.uppercase_triggers_english = try c.decodeIfPresent(Bool.self, forKey: .uppercase_triggers_english) ?? true
-        self.english_auto_correct = try c.decodeIfPresent(Bool.self, forKey: .english_auto_correct) ?? true
-        self.show_status_toast = try c.decodeIfPresent(Bool.self, forKey: .show_status_toast) ?? true
-        self.minus_equal_paging = try c.decodeIfPresent(Bool.self, forKey: .minus_equal_paging) ?? true
+        self.chinese_punctuation =
+            try c.decodeIfPresent(Bool.self, forKey: .chinese_punctuation) ?? true
+        self.english_toggle_key =
+            try c.decodeIfPresent(String.self, forKey: .english_toggle_key) ?? "both_shift"
+        self.shift_commit_mode =
+            try c.decodeIfPresent(String.self, forKey: .shift_commit_mode) ?? "commit_and_toggle"
+        self.uppercase_triggers_english =
+            try c.decodeIfPresent(Bool.self, forKey: .uppercase_triggers_english) ?? true
+        self.english_auto_correct =
+            try c.decodeIfPresent(Bool.self, forKey: .english_auto_correct) ?? true
+        self.show_status_toast =
+            try c.decodeIfPresent(Bool.self, forKey: .show_status_toast) ?? true
+        self.minus_equal_paging =
+            try c.decodeIfPresent(Bool.self, forKey: .minus_equal_paging) ?? true
         self.bracket_paging = try c.decodeIfPresent(Bool.self, forKey: .bracket_paging) ?? false
-        self.comma_period_paging = try c.decodeIfPresent(Bool.self, forKey: .comma_period_paging) ?? false
-        self.semicolon_apostrophe_select = try c.decodeIfPresent(Bool.self, forKey: .semicolon_apostrophe_select) ?? false
-        self.record_training_samples = try c.decodeIfPresent(Bool.self, forKey: .record_training_samples) ?? false
+        self.comma_period_paging =
+            try c.decodeIfPresent(Bool.self, forKey: .comma_period_paging) ?? false
+        self.semicolon_apostrophe_select =
+            try c.decodeIfPresent(Bool.self, forKey: .semicolon_apostrophe_select) ?? false
+        self.record_training_samples =
+            try c.decodeIfPresent(Bool.self, forKey: .record_training_samples) ?? false
         self.anti_jitter_ms = try c.decodeIfPresent(UInt64.self, forKey: .anti_jitter_ms) ?? 60
         self.page_size = try c.decodeIfPresent(Int.self, forKey: .page_size) ?? 5
-        self.candidate_font_size = try c.decodeIfPresent(Int.self, forKey: .candidate_font_size) ?? 15
-        self.candidate_layout = try c.decodeIfPresent(String.self, forKey: .candidate_layout) ?? "horizontal"
-        self.candidate_theme = try c.decodeIfPresent(String.self, forKey: .candidate_theme) ?? "system"
-        self.candidate_material = try c.decodeIfPresent(String.self, forKey: .candidate_material) ?? "vibrancy"
-        self.candidate_panel_radius = try c.decodeIfPresent(Double.self, forKey: .candidate_panel_radius) ?? 11.0
-        self.candidate_padding_v = try c.decodeIfPresent(Double.self, forKey: .candidate_padding_v) ?? 7.0
-        self.candidate_padding_h = try c.decodeIfPresent(Double.self, forKey: .candidate_padding_h) ?? 10.0
-        self.auto_check_updates = try c.decodeIfPresent(Bool.self, forKey: .auto_check_updates) ?? true
+        self.candidate_font_size =
+            try c.decodeIfPresent(Int.self, forKey: .candidate_font_size) ?? 15
+        self.candidate_layout =
+            try c.decodeIfPresent(String.self, forKey: .candidate_layout) ?? "horizontal"
+        self.candidate_theme =
+            try c.decodeIfPresent(String.self, forKey: .candidate_theme) ?? "system"
+        self.candidate_material =
+            try c.decodeIfPresent(String.self, forKey: .candidate_material) ?? "vibrancy"
+        self.candidate_panel_radius =
+            try c.decodeIfPresent(Double.self, forKey: .candidate_panel_radius) ?? 11.0
+        self.candidate_padding_v =
+            try c.decodeIfPresent(Double.self, forKey: .candidate_padding_v) ?? 7.0
+        self.candidate_padding_h =
+            try c.decodeIfPresent(Double.self, forKey: .candidate_padding_h) ?? 10.0
+        self.auto_check_updates =
+            try c.decodeIfPresent(Bool.self, forKey: .auto_check_updates) ?? true
         self.network_proxy = try c.decodeIfPresent(String.self, forKey: .network_proxy) ?? ""
-        self.date_time_shortcuts = try c.decodeIfPresent(Bool.self, forKey: .date_time_shortcuts) ?? true
-        self.single_letter_shortcuts = try c.decodeIfPresent(Bool.self, forKey: .single_letter_shortcuts) ?? false
-        self.emoji_suggestions = try c.decodeIfPresent(Bool.self, forKey: .emoji_suggestions) ?? true
-        self.kaomoji_suggestions = try c.decodeIfPresent(Bool.self, forKey: .kaomoji_suggestions) ?? true
-        self.suppress_emoji_in_ide = try c.decodeIfPresent(Bool.self, forKey: .suppress_emoji_in_ide) ?? false
+        self.date_time_shortcuts =
+            try c.decodeIfPresent(Bool.self, forKey: .date_time_shortcuts) ?? true
+        self.single_letter_shortcuts =
+            try c.decodeIfPresent(Bool.self, forKey: .single_letter_shortcuts) ?? false
+        self.emoji_suggestions =
+            try c.decodeIfPresent(Bool.self, forKey: .emoji_suggestions) ?? true
+        self.kaomoji_suggestions =
+            try c.decodeIfPresent(Bool.self, forKey: .kaomoji_suggestions) ?? true
+        self.suppress_emoji_in_ide =
+            try c.decodeIfPresent(Bool.self, forKey: .suppress_emoji_in_ide) ?? false
         self.tier2_enabled = try c.decodeIfPresent(Bool.self, forKey: .tier2_enabled) ?? false
         self.tier2_model_dir = try c.decodeIfPresent(String.self, forKey: .tier2_model_dir) ?? ""
-        self.tier2_margin_threshold = try c.decodeIfPresent(Double.self, forKey: .tier2_margin_threshold) ?? 2.2
+        self.tier2_margin_threshold =
+            try c.decodeIfPresent(Double.self, forKey: .tier2_margin_threshold) ?? 2.2
         self.tier2_alpha = try c.decodeIfPresent(Double.self, forKey: .tier2_alpha) ?? 0.45
         self.neural_ghost_tab = try c.decodeIfPresent(Bool.self, forKey: .neural_ghost_tab) ?? true
-        self.smart_punct_ghost = try c.decodeIfPresent(Bool.self, forKey: .smart_punct_ghost) ?? true
-        self.normalize_variants = try c.decodeIfPresent(Bool.self, forKey: .normalize_variants) ?? true
+        self.smart_punct_ghost =
+            try c.decodeIfPresent(Bool.self, forKey: .smart_punct_ghost) ?? true
+        self.normalize_variants =
+            try c.decodeIfPresent(Bool.self, forKey: .normalize_variants) ?? true
         self.voice = try c.decodeIfPresent(ChimeVoiceConfigDTO.self, forKey: .voice) ?? .default
     }
 }
@@ -639,7 +676,8 @@ public struct ChimeModifierToggleState: Sendable {
         }
 
         if toggleRule == "caps_lock" {
-            let hasOtherMod = flags.contains(.command) || flags.contains(.control)
+            let hasOtherMod =
+                flags.contains(.command) || flags.contains(.control)
                 || flags.contains(.option) || flags.contains(.shift)
             if hasOtherMod {
                 keyOrMouseDuringModifier = true
@@ -652,16 +690,18 @@ public struct ChimeModifierToggleState: Sendable {
             return true
         }
 
-        let isControlRule = toggleRule == "both_control"
+        let isControlRule =
+            toggleRule == "both_control"
             || toggleRule == "left_control"
             || toggleRule == "right_control"
 
         let targetFlag: NSEvent.ModifierFlags = isControlRule ? .control : .shift
-        let hasOtherMod: Bool = if isControlRule {
-            flags.contains(.command) || flags.contains(.shift) || flags.contains(.option)
-        } else {
-            flags.contains(.command) || flags.contains(.control) || flags.contains(.option)
-        }
+        let hasOtherMod: Bool =
+            if isControlRule {
+                flags.contains(.command) || flags.contains(.shift) || flags.contains(.option)
+            } else {
+                flags.contains(.command) || flags.contains(.control) || flags.contains(.option)
+            }
         if hasOtherMod {
             chordTainted = true
             keyOrMouseDuringModifier = true
@@ -688,7 +728,8 @@ public struct ChimeModifierToggleState: Sendable {
             // If the target modifier was ALREADY held during a chord (e.g. `Cmd+Shift+S` where
             // `Cmd` releases slightly before `Shift`), or if this `.flagsChanged` originated from
             // a non-target key releasing (`keyCode` != target left/right), never arm a fresh tap!
-            let isNonTargetKeyEvent = keyCode != 0
+            let isNonTargetKeyEvent =
+                keyCode != 0
                 && keyCode != 0xFFFF
                 && keyCode != leftKeyCode
                 && keyCode != rightKeyCode
@@ -702,21 +743,23 @@ public struct ChimeModifierToggleState: Sendable {
             }
 
             wasTargetDown = true
-            let detectedSide: UInt16 = if keyCode == leftKeyCode || isLeftDeviceBit {
-                leftKeyCode
-            } else if keyCode == rightKeyCode || isRightDeviceBit {
-                rightKeyCode
-            } else {
-                0
-            }
-            let allowed: Bool = switch toggleRule {
-            case leftRule:
-                detectedSide == leftKeyCode
-            case rightRule:
-                detectedSide == rightKeyCode
-            default:
-                true
-            }
+            let detectedSide: UInt16 =
+                if keyCode == leftKeyCode || isLeftDeviceBit {
+                    leftKeyCode
+                } else if keyCode == rightKeyCode || isRightDeviceBit {
+                    rightKeyCode
+                } else {
+                    0
+                }
+            let allowed: Bool =
+                switch toggleRule {
+                case leftRule:
+                    detectedSide == leftKeyCode
+                case rightRule:
+                    detectedSide == rightKeyCode
+                default:
+                    true
+                }
             if allowed {
                 modifierDownUptime = now
                 modifierDownSide = detectedSide
@@ -795,7 +838,8 @@ public final class ChimeEngineBridge {
     private var enStatusItem: NSStatusItem?
 
     private init() {
-        let appSupport = FileManager.default
+        let appSupport =
+            FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)
             .first?
             .appendingPathComponent("Chime", isDirectory: true)
@@ -870,7 +914,9 @@ public final class ChimeEngineBridge {
         // `.flagsChanged` and mouse clicks require ZERO Accessibility permission on macOS and catch
         // bare `Shift` taps reliably even in apps/terminals that do not forward idle `flagsChanged`
         // over `IMKInputSession` IPC!
-        NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .leftMouseDown, .rightMouseDown]) { [weak self] event in
+        NSEvent.addGlobalMonitorForEvents(matching: [
+            .flagsChanged, .leftMouseDown, .rightMouseDown,
+        ]) { [weak self] event in
             let type = event.type
             let input = ChimeKeyInput(event)
             Task { @MainActor [weak self] in
@@ -888,7 +934,8 @@ public final class ChimeEngineBridge {
                     self.syncMenuBarEnBadge()
                     return
                 }
-                ChimeVoiceController.shared.handleFlagsChanged(keyCode: input.keyCode, flags: input.flags)
+                ChimeVoiceController.shared.handleFlagsChanged(
+                    keyCode: input.keyCode, flags: input.flags)
                 if let resp = self.pollModifierToggle(
                     controllerKey: self.activeControllerKey,
                     keyCode: input.keyCode,
@@ -897,7 +944,8 @@ public final class ChimeEngineBridge {
                     if let key = self.activeControllerKey {
                         self.applyResponseToStoredClient(controllerKey: key, resp: resp)
                     }
-                    self.presentModeChangeFeedback(resp: resp, controllerKey: self.activeControllerKey)
+                    self.presentModeChangeFeedback(
+                        resp: resp, controllerKey: self.activeControllerKey)
                 }
             }
         }
@@ -915,7 +963,7 @@ public final class ChimeEngineBridge {
 
     public nonisolated static func isChimeSelectedInTIS() -> Bool {
         guard let src = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
-              let ptr = TISGetInputSourceProperty(src, kTISPropertyInputSourceID)
+            let ptr = TISGetInputSourceProperty(src, kTISPropertyInputSourceID)
         else {
             return false
         }
@@ -929,7 +977,7 @@ public final class ChimeEngineBridge {
     /// (such as Qt/Telegram's `Cmd+W`) always resolve ASCII key equivalents cleanly under Chime.
     public nonisolated static func preferredAsciiKeyboardLayoutID() -> String {
         if let src = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
-           let ptr = TISGetInputSourceProperty(src, kTISPropertyInputSourceID)
+            let ptr = TISGetInputSourceProperty(src, kTISPropertyInputSourceID)
         {
             let layoutId = Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
             if !layoutId.isEmpty {
@@ -941,7 +989,8 @@ public final class ChimeEngineBridge {
 
     public nonisolated static func overrideAsciiKeyboardLayout(for client: Any?) {
         guard let textClient = client as? IMKTextInput else { return }
-        ChimeSafeIMK.safeOverrideKeyboard(of: textClient, layoutId: preferredAsciiKeyboardLayoutID())
+        ChimeSafeIMK.safeOverrideKeyboard(
+            of: textClient, layoutId: preferredAsciiKeyboardLayoutID())
     }
 
     public func syncMenuBarEnBadge() {
@@ -979,7 +1028,8 @@ public final class ChimeEngineBridge {
     ) {
         syncMenuBarEnBadge()
         guard resp.show_status_toast else { return }
-        let rect = preferredRect
+        let rect =
+            preferredRect
             ?? CandidatePanel.shared.activeAnchorCaret
             ?? liveCaretOrMouseRect(for: controllerKey)
         StatusToastPanel.shared.show(
@@ -1025,8 +1075,9 @@ public final class ChimeEngineBridge {
     }
 
     private static func isPlausibleCaretRect(_ rect: NSRect) -> Bool {
-        guard rect.origin.x.isFinite && rect.origin.y.isFinite
-            && rect.size.width.isFinite && rect.size.height.isFinite
+        guard
+            rect.origin.x.isFinite && rect.origin.y.isFinite
+                && rect.size.width.isFinite && rect.size.height.isFinite
         else {
             return false
         }
@@ -1047,7 +1098,7 @@ public final class ChimeEngineBridge {
         }
         if let key = controllerKey ?? activeControllerKey, let slot = slots[key] {
             if let client = slot.lastClientObject as? IMKTextInput,
-               let live = Self.queryValidatedCaretRect(from: client)
+                let live = Self.queryValidatedCaretRect(from: client)
             {
                 return live
             }
@@ -1159,15 +1210,16 @@ public final class ChimeEngineBridge {
         _ snap: EditableVoiceTargetSnapshot
     ) -> EditableVoiceTargetDecision {
         if !snap.clientBundleId.isEmpty,
-           !snap.frontmostBundleId.isEmpty,
-           snap.clientBundleId != snap.frontmostBundleId,
-           snap.windowLevel <= snap.normalWindowLevel
+            !snap.frontmostBundleId.isEmpty,
+            snap.clientBundleId != snap.frontmostBundleId,
+            snap.windowLevel <= snap.normalWindowLevel
         {
-            return .block(reason: "background_client:\(snap.clientBundleId)!=front:\(snap.frontmostBundleId)")
+            return .block(
+                reason: "background_client:\(snap.clientBundleId)!=front:\(snap.frontmostBundleId)")
         }
         if !snap.ownBundleId.isEmpty,
-           snap.clientBundleId == snap.ownBundleId,
-           !snap.ownFirstResponderEditable
+            snap.clientBundleId == snap.ownBundleId,
+            !snap.ownFirstResponderEditable
         {
             return .block(reason: "own_non_editable_window")
         }
@@ -1193,11 +1245,12 @@ public final class ChimeEngineBridge {
         // during `Fn` hold-to-talk arming (`IMKServer Stall detected`).
         AXUIElementSetMessagingTimeout(systemWide, 0.03)
         var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            systemWide,
-            kAXFocusedUIElementAttribute as CFString,
-            &focusedRef
-        ) == .success,
+        guard
+            AXUIElementCopyAttributeValue(
+                systemWide,
+                kAXFocusedUIElementAttribute as CFString,
+                &focusedRef
+            ) == .success,
             let focusedRef,
             CFGetTypeID(focusedRef) == AXUIElementGetTypeID()
         else {
@@ -1206,15 +1259,18 @@ public final class ChimeEngineBridge {
         let element = unsafeDowncast(focusedRef, to: AXUIElement.self)
         AXUIElementSetMessagingTimeout(element, 0.03)
         var editableRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editableRef) == .success,
-           let editable = editableRef as? Bool,
-           editable
+        if AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editableRef)
+            == .success,
+            let editable = editableRef as? Bool,
+            editable
         {
             return nil
         }
         var roleRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
-              let role = roleRef as? String
+        guard
+            AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef)
+                == .success,
+            let role = roleRef as? String
         else {
             return nil
         }
@@ -1224,7 +1280,7 @@ public final class ChimeEngineBridge {
     /// Currently focused text client targeted by hold-to-talk voice dictation.
     public func activeTextClient() -> (key: ObjectIdentifier, client: IMKTextInput)? {
         guard let key = activeControllerKey,
-              let client = slots[key]?.lastClientObject as? IMKTextInput
+            let client = slots[key]?.lastClientObject as? IMKTextInput
         else {
             return nil
         }
@@ -1246,11 +1302,12 @@ public final class ChimeEngineBridge {
         let ownBundle = Bundle.main.bundleIdentifier ?? ""
         let winLevel = Int32(client.windowLevel())
         let normalLevel = CGWindowLevelForKey(.normalWindow)
-        let ownEditable: Bool = if let tv = NSApp.keyWindow?.firstResponder as? NSTextView {
-            tv.isEditable
-        } else {
-            false
-        }
+        let ownEditable: Bool =
+            if let tv = NSApp.keyWindow?.firstResponder as? NSTextView {
+                tv.isEditable
+            } else {
+                false
+            }
         let liveCaret = Self.queryValidatedCaretRect(from: client)
         let sel = client.selectedRange()
         let marked = client.markedRange()
@@ -1291,7 +1348,7 @@ public final class ChimeEngineBridge {
         pollTasks.removeValue(forKey: controllerKey)?.cancel()
         reset(controllerKey: controllerKey)
         if hadMarkedPreedit(for: controllerKey),
-           let client = slots[controllerKey]?.lastClientObject as? IMKTextInput
+            let client = slots[controllerKey]?.lastClientObject as? IMKTextInput
         {
             ChimeSafeIMK.safeSetMarkedText(
                 "",
@@ -1316,7 +1373,8 @@ public final class ChimeEngineBridge {
     /// Samples frontmost app/window title (strictly async off-main) & newly updated non-concealed
     /// clipboard text into the shared live entity bus (strictly bypassed in secure password fields).
     public func refreshLiveContext(secureInput: Bool = false, force: Bool = false) {
-        LiveContextExtractor.shared.sampleAndIngest(secureInput: secureInput, force: force) { [weak self] text in
+        LiveContextExtractor.shared.sampleAndIngest(secureInput: secureInput, force: force) {
+            [weak self] text in
             self?.ingestLiveContextText(text)
         }
     }
@@ -1324,7 +1382,8 @@ public final class ChimeEngineBridge {
     /// Schedules a coalesced, non-blocking live context sample after IMK `activateServer` so tab
     /// switching in terminals/IDEs never performs re-entrant AX IPC on the main thread.
     public func scheduleLiveContextAfterActivation(secureInput: Bool = false) {
-        LiveContextExtractor.shared.scheduleAfterActivation(secureInput: secureInput) { [weak self] text in
+        LiveContextExtractor.shared.scheduleAfterActivation(secureInput: secureInput) {
+            [weak self] text in
             self?.ingestLiveContextText(text)
         }
     }
@@ -1340,7 +1399,9 @@ public final class ChimeEngineBridge {
 
     /// Read-only personal entity + focused document surrounding context + recent rolling context
     /// bias prompt for offline `Qwen3-ASR-0.6B`.
-    public func voiceBiasPrompt(controllerKey: ObjectIdentifier?, surroundingText: String = "") -> String {
+    public func voiceBiasPrompt(controllerKey: ObjectIdentifier?, surroundingText: String = "")
+        -> String
+    {
         guard let handle else { return "" }
         refreshLiveContext(secureInput: false, force: true)
         let sid = controllerKey.flatMap { slots[$0]?.sessionId } ?? 0
@@ -1426,7 +1487,7 @@ public final class ChimeEngineBridge {
         enableLora: Bool = true
     ) -> ChimeDailyEvolutionReportDTO? {
         guard let handle,
-              let ptr = chime_engine_run_nightly_evolution_json(handle, force, enableLora)
+            let ptr = chime_engine_run_nightly_evolution_json(handle, force, enableLora)
         else { return nil }
         defer { chime_string_free(ptr) }
         let raw = String(cString: ptr)
@@ -1438,14 +1499,14 @@ public final class ChimeEngineBridge {
     /// the Settings transparency panel (`clade:RFC-121` §5.3).
     public func fetchEvolutionStatus(reportLimit: UInt32 = 7) -> ChimeEvolutionStatusDTO {
         guard let handle,
-              let ptr = chime_engine_evolution_status_json(handle, reportLimit)
+            let ptr = chime_engine_evolution_status_json(handle, reportLimit)
         else {
             return ChimeEvolutionStatusDTO(reports: [], confusions: [])
         }
         defer { chime_string_free(ptr) }
         let raw = String(cString: ptr)
         guard let data = raw.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(ChimeEvolutionStatusDTO.self, from: data)
+            let decoded = try? JSONDecoder().decode(ChimeEvolutionStatusDTO.self, from: data)
         else {
             return ChimeEvolutionStatusDTO(reports: [], confusions: [])
         }
@@ -1555,7 +1616,8 @@ public final class ChimeEngineBridge {
         AIWholeSentenceController.shared.clear()
         StatusToastPanel.shared.hide()
         syncMenuBarEnBadge()
-        guard let slot = slots.removeValue(forKey: controllerKey), let handle, slot.sessionId != 0 else {
+        guard let slot = slots.removeValue(forKey: controllerKey), let handle, slot.sessionId != 0
+        else {
             return
         }
         chime_session_destroy(handle, slot.sessionId)
@@ -1600,6 +1662,47 @@ public final class ChimeEngineBridge {
             setHadMarkedPreedit(for: controllerKey, value: false)
         }
         return hadMarked
+    }
+
+    /// Records an accepted AI pinyin candidate before `commitComposition` clears the core
+    /// session, so local `typing_samples` contains raw pinyin → final AI surface.
+    public func recordAIPinyinCommit(
+        controllerKey: ObjectIdentifier,
+        rawKeys: String,
+        committedSurface: String
+    ) {
+        guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else { return }
+        rawKeys.withCString { rawC in
+            committedSurface.withCString { surfaceC in
+                chime_record_ai_pinyin_commit(handle, slot.sessionId, rawC, surfaceC)
+            }
+        }
+    }
+
+    /// Records an applied AI action (`original → final`) into local `input_timeline` when training
+    /// samples are enabled.
+    public func recordAIAction(
+        appBundleId: String,
+        modality: String,
+        originalText: String,
+        finalText: String
+    ) {
+        guard let handle else { return }
+        modality.withCString { modalityC in
+            appBundleId.withCString { appC in
+                originalText.withCString { originalC in
+                    finalText.withCString { finalC in
+                        chime_record_ai_action(
+                            handle,
+                            modalityC,
+                            appC,
+                            originalC,
+                            finalC
+                        )
+                    }
+                }
+            }
+        }
     }
 
     @discardableResult
@@ -1648,12 +1751,14 @@ public final class ChimeEngineBridge {
     ) -> ChimeResponse? {
         guard let handle else { return nil }
         let now = ProcessInfo.processInfo.systemUptime
-        guard modifierToggleState.processFlagsChanged(
-            toggleRule: cachedConfig.english_toggle_key,
-            keyCode: keyCode,
-            flags: flags,
-            now: now
-        ) else {
+        guard
+            modifierToggleState.processFlagsChanged(
+                toggleRule: cachedConfig.english_toggle_key,
+                keyCode: keyCode,
+                flags: flags,
+                now: now
+            )
+        else {
             return nil
         }
         let sid = (controllerKey ?? activeControllerKey).flatMap { slots[$0]?.sessionId } ?? 0
@@ -1735,7 +1840,9 @@ public final class ChimeEngineBridge {
         return resp
     }
 
-    public func selectCandidateFromPanel(controllerKey: ObjectIdentifier, index: Int) -> ChimeResponse {
+    public func selectCandidateFromPanel(controllerKey: ObjectIdentifier, index: Int)
+        -> ChimeResponse
+    {
         pollTasks[controllerKey]?.cancel()
         pollTasks[controllerKey] = nil
         guard let slot = slots[controllerKey], let handle, slot.sessionId != 0 else {
@@ -1777,14 +1884,16 @@ public final class ChimeEngineBridge {
 
     /// Share the marked-text lifecycle between keyboard and candidate-panel selection.
     func nextMarkUpdate(controllerKey: ObjectIdentifier, resp: ChimeResponse) -> ClientMarkUpdate {
-        let update = ClientMarkUpdate(previouslyMarked: hadMarkedPreedit(for: controllerKey),
-                                      committed: resp.committed_text, preedit: resp.preedit_text)
+        let update = ClientMarkUpdate(
+            previouslyMarked: hadMarkedPreedit(for: controllerKey),
+            committed: resp.committed_text, preedit: resp.preedit_text)
         setHadMarkedPreedit(for: controllerKey, value: !resp.preedit_text.isEmpty)
         return update
     }
 
     public func applyResponseToStoredClient(controllerKey: ObjectIdentifier, resp: ChimeResponse) {
-        guard let slot = slots[controllerKey], let client = slot.lastClientObject as? IMKTextInput else {
+        guard let slot = slots[controllerKey], let client = slot.lastClientObject as? IMKTextInput
+        else {
             AIWholeSentenceController.shared.clear()
             return
         }
@@ -1820,8 +1929,8 @@ public final class ChimeEngineBridge {
     @discardableResult
     public func setConfig(_ config: ChimeConfigDTO) -> Bool {
         guard let handle,
-              let data = try? encoder.encode(config),
-              let jsonStr = String(data: data, encoding: .utf8)
+            let data = try? encoder.encode(config),
+            let jsonStr = String(data: data, encoding: .utf8)
         else {
             return false
         }
@@ -1918,7 +2027,8 @@ public final class ChimeEngineBridge {
     /// Immediately drains ready async results when woken by the GPU worker push callback
     /// (`clade:RFC-64` M4.2), eliminating fixed polling jitter on the common path.
     func handleAsyncWakeFromWorker() {
-        guard let handle, let key = activeControllerKey, let slot = slots[key], slot.sessionId != 0 else {
+        guard let handle, let key = activeControllerKey, let slot = slots[key], slot.sessionId != 0
+        else {
             return
         }
         if let rawPtr = chime_poll_async_rerank(handle, slot.sessionId) {
@@ -1947,7 +2057,9 @@ public final class ChimeEngineBridge {
             for delayMs in [60, 140, 220] {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 if Task.isCancelled { return }
-                guard let self, let handle = self.handle, let slot = self.slots[controllerKey], slot.sessionId == sessionId else {
+                guard let self, let handle = self.handle, let slot = self.slots[controllerKey],
+                    slot.sessionId == sessionId
+                else {
                     return
                 }
                 if let rawPtr = chime_poll_async_rerank(handle, sessionId) {
@@ -1971,7 +2083,9 @@ public final class ChimeEngineBridge {
         decodeGenericAndFree(rawPtr, as: ChimeResponse.self) ?? .unhandled
     }
 
-    private func decodeGenericAndFree<T: Decodable>(_ rawPtr: UnsafeMutablePointer<CChar>?, as type: T.Type) -> T? {
+    private func decodeGenericAndFree<T: Decodable>(
+        _ rawPtr: UnsafeMutablePointer<CChar>?, as type: T.Type
+    ) -> T? {
         guard let rawPtr else { return nil }
         defer { chime_string_free(rawPtr) }
         let jsonStr = String(cString: rawPtr)

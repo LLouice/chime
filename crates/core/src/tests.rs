@@ -2283,3 +2283,45 @@ fn test_ai_pinyin_input_full_mixed_pinyin_and_code_tokens() {
     assert_eq!(ai.tokens[0].pinyin, "yong");
     assert!(ai.tokens.iter().any(|t| t.is_english));
 }
+
+#[test]
+fn test_ai_training_commit_records_typing_sample_and_action_timeline() {
+    let support = tempfile::tempdir().expect("tempdir");
+    let mut engine =
+        ChimeEngine::with_data_dir(support.path(), None).expect("engine with data dir");
+    let mut cfg = engine.config().clone();
+    cfg.record_training_samples = true;
+    engine.update_config(cfg).expect("enable training samples");
+    let sid = engine.create_session("com.apple.TextEdit");
+
+    engine.record_ai_pinyin_commit(sid, "Fan'Chuang", " 帆船 ", 1_700_000_000);
+    let samples = engine
+        .user_store()
+        .export_typing_samples()
+        .expect("export typing samples");
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].raw_keys, "fan'chuang");
+    assert_eq!(samples[0].committed_surface, "帆船");
+    assert_eq!(samples[0].app_bundle_id, "com.apple.TextEdit");
+
+    engine.record_ai_action(
+        "polish",
+        "com.apple.TextEdit",
+        "原文",
+        "改写",
+        1_700_000_000_000,
+    );
+    let events = engine.user_store().timeline_events_since(0, 10);
+    assert!(events.iter().any(|event| {
+        event.modality == "ai_auto"
+            && event.text == "帆船"
+            && event.diff_old == "fan'chuang"
+            && event.diff_new == "帆船"
+    }));
+    assert!(events.iter().any(|event| {
+        event.modality == "ai_polish"
+            && event.text == "改写"
+            && event.diff_old == "原文"
+            && event.diff_new == "改写"
+    }));
+}

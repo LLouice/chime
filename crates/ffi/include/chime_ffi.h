@@ -23,6 +23,12 @@ uint64_t chime_session_create(ChimeEngineHandle *engine,
 void chime_session_destroy(ChimeEngineHandle *engine, uint64_t session_id);
 void chime_reset_session(ChimeEngineHandle *engine, uint64_t session_id);
 char *chime_commit_composition(ChimeEngineHandle *engine, uint64_t session_id);
+void chime_record_ai_pinyin_commit(ChimeEngineHandle *engine,
+                                   uint64_t session_id, const char *raw_keys,
+                                   const char *committed_surface);
+void chime_record_ai_action(ChimeEngineHandle *engine, const char *modality,
+                            const char *app_bundle_id,
+                            const char *original_text, const char *final_text);
 void chime_sync_context(ChimeEngineHandle *engine, uint64_t session_id,
                         const char *surrounding_left);
 void chime_sync_context_ex(ChimeEngineHandle *engine, uint64_t session_id,

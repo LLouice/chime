@@ -232,6 +232,14 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - 验证：真实 endpoint recall probe `fan'chuang` 3/3 返回 `帆船`（首位，其余为翻船/翻窗/返厂）；`cargo test -p chime-llm` 28、`cargo test -p chime-ffi --lib llm` 27、Swift **187** 全绿；clippy/`cargo +nightly fmt --check` 通过。
 - 真机：新构建安装触发 recall 请求（`ai-auto` log reason/mode 已埋点），首轮请求真实 endpoint 返回 `reason=empty`（14.9s），未捕获最终 `✨ AI 召回` 行；留待下次真机复测。已安装构建 `bafc528c…`（M3b 首版；最新去重/cap5/mixed 修复已入源码待下次构建），输入源已恢复 ABC，配置已迁移 Keychain。
 
+## 本地训练 / Prompt 优化数据记录（2026-12-24，observed）
+
+- 开关：Settings 已有 `record_training_samples`（SettingsWindow “记录本地打字训练样本”）；本轮已在本机 `config.toml` 设为 `true`，重启 Chime 生效。
+- `typing_samples`（`~/Library/Application Support/Chime/user_store.db`）：记录 `left_context`、`raw_keys`、`committed_surface`、`app_bundle_id`、`created_secs`；普通 Rime 提交路径已有；本轮新增 `chime_record_ai_pinyin_commit`，AI 自动召回/整句被 `Tab`/点击/动作热键接受时也写入 raw→AI final，并更新用户 commit habits。
+- `input_timeline`：普通/修复路径已有；本轮 AI 自动接受记录 `modality="ai_auto"`（`diff_old=raw_keys`, `text/diff_new=final`）；AI 动作应用时由 `LLMRewriteController.accept` 记录 `modality="ai_<task>"`（如 `ai_polish`/`ai_translate`，`diff_old=original`, `text/diff_new=final`）。
+- 隐私与范围：仅本机 SQLite；不写 API key；包含输入/上屏文本/上下文/前台 app bundle ID；关闭开关即停止追加；可备份/删除 `user_store.db`。`typing_samples` 可供 `chime bench --replay` 与 `corpus-export`/LoRA 导出管线使用；AI 反馈可用 SQL 或后续导出工具分析。
+- 验证：`test_ai_training_commit_records_typing_sample_and_action_timeline`（core）覆盖样本/timeline；Swift 187 tests 通过；最终构建待真机确认 AI 接受落库。
+
 ## 后续待办
 
 - 真机已补测 M1a/M1b/M2a/M2b1/M2d 主交互（Option+Return 胶囊/流式预览/备选循环/Enter 替换/Cmd+Z/Esc；`nihaoshijie` 自动整句 Tab；`nhsj` 多候选 `1/3→3/3` 切换/Tab/撤销；模糊 `zongguo`、混拼 `nihaosj`、混代码 `nihaochrome`、小鹤 `vsgo`）；仍待补测：M2a diff 颜色视觉、设置页多方案 Picker/复制/删除确认/名称编辑/损坏恢复、跨宿主（Chrome/Notes/Terminal）与暗色/窄屏视觉。

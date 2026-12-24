@@ -898,6 +898,11 @@ public final class AIWholeSentenceController {
         CandidatePanel.shared.onSelectAISuggestion = nil
         CandidatePanel.shared.onCycleAISuggestion = nil
         CandidatePanel.shared.setAISuggestions([])
+        ChimeEngineBridge.shared.recordAIPinyinCommit(
+            controllerKey: controllerKey,
+            rawKeys: session.aiInput?.raw ?? session.rawPreedit,
+            committedSurface: consumed.text
+        )
 
         _ = ChimeEngineBridge.shared.commitComposition(controllerKey: controllerKey)
         // `insertText` with NSNotFound replacement finishes the marked composition natively;

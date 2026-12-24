@@ -226,6 +226,80 @@ pub unsafe extern "C" fn chime_commit_composition(
     }
 }
 
+/// Records an AI-accepted pinyin candidate into local training samples/habits. Used by the Swift
+/// auto-whole-sentence/recall acceptance path before clearing the composition.
+///
+/// # Safety
+///
+/// `engine` must be valid; `raw_keys` and `committed_surface` must each be null or a valid
+/// NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_record_ai_pinyin_commit(
+    engine: *mut ChimeEngineHandle,
+    session_id: u64,
+    raw_keys: *const c_char,
+    committed_surface: *const c_char,
+) {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, (), |eng| {
+            let raw = if raw_keys.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(raw_keys).to_string_lossy().into_owned()
+            };
+            let surface = if committed_surface.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(committed_surface)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            eng.record_ai_pinyin_commit(session_id, &raw, &surface, current_epoch_secs());
+        });
+    }
+}
+
+/// Records an applied AI action pair (`original -> final`) into the local `input_timeline` table
+/// when `record_training_samples` is enabled.
+///
+/// # Safety
+///
+/// `engine` must be valid; all string pointers must each be null or valid NUL-terminated UTF-8 C
+/// strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chime_record_ai_action(
+    engine: *mut ChimeEngineHandle,
+    modality: *const c_char,
+    app_bundle_id: *const c_char,
+    original_text: *const c_char,
+    final_text: *const c_char,
+) {
+    // SAFETY: Caller contract.
+    unsafe {
+        with_engine_mut(engine, (), |eng| {
+            let read = |ptr: *const c_char| {
+                if ptr.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+                }
+            };
+            let modality = read(modality);
+            let app = read(app_bundle_id);
+            let original = read(original_text);
+            let final_text = read(final_text);
+            eng.record_ai_action(
+                &modality,
+                &app,
+                &original,
+                &final_text,
+                current_epoch_secs().saturating_mul(1000),
+            );
+        });
+    }
+}
+
 /// Synchronizes `session_id`'s sliding `left_context` window from the host app's live text before
 /// cursor when idle.
 ///

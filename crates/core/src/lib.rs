@@ -1357,6 +1357,98 @@ impl ChimeEngine {
         self.build_snapshot(idx, false, String::new())
     }
 
+    /// Records an externally accepted AI pinyin candidate (`Tab`/click/action hotkey).
+    ///
+    /// The normal Rime commit path records `TypingSample` inside `commit_candidate_value`, but
+    /// AI whole-sentence/recall acceptance clears the core session and inserts the AI text from
+    /// Swift. This bridge records the raw pinyin keys and final AI surface in the same local
+    /// `typing_samples` table (when `record_training_samples` is enabled) and updates user habits
+    /// so future decoding/AI evaluation can replay the accepted result. Never called for secure
+    /// input (caller gates before accepting).
+    pub fn record_ai_pinyin_commit(
+        &mut self,
+        session_id: u64,
+        raw_keys: &str,
+        committed_surface: &str,
+        now_epoch_secs: u64,
+    ) {
+        let raw = raw_keys.trim().to_ascii_lowercase();
+        let surface = committed_surface.trim();
+        if raw.is_empty() || surface.is_empty() {
+            return;
+        }
+        let Some(idx) = self.touch_session(session_id) else {
+            return;
+        };
+        let app_id = self.sessions[idx].app_bundle_id.clone();
+        let left_context = self.sessions[idx].left_context.clone();
+        let record_training = self.config.record_training_samples;
+        self.user_store.with_batch_transaction(|store| {
+            store.record_commit(&raw, surface, &app_id, now_epoch_secs);
+            if record_training {
+                store.record_timeline_event(
+                    now_epoch_secs.saturating_mul(1000),
+                    "ai_auto",
+                    &app_id,
+                    surface,
+                    &raw,
+                    surface,
+                    0,
+                );
+                store.record_typing_sample(
+                    &TypingSample {
+                        left_context,
+                        raw_keys: raw,
+                        committed_surface: surface.to_string(),
+                        app_bundle_id: app_id,
+                    },
+                    now_epoch_secs,
+                );
+            }
+        });
+    }
+
+    /// Records an applied AI action result (`rewrite/polish/translate/summarize`) into the local
+    /// `input_timeline` table for offline prompt quality review. Only active when
+    /// `record_training_samples` is enabled; stores original text in `diff_old` and final text
+    /// in `text`/`diff_new`.
+    pub fn record_ai_action(
+        &self,
+        modality: &str,
+        app_bundle_id: &str,
+        original_text: &str,
+        final_text: &str,
+        now_ms: u64,
+    ) {
+        if !self.config.record_training_samples {
+            return;
+        }
+        let task = modality.trim();
+        let final_text = final_text.trim();
+        if task.is_empty() || final_text.is_empty() {
+            return;
+        }
+        let modality = if task.starts_with("ai_") {
+            task.to_string()
+        } else {
+            format!("ai_{task}")
+        };
+        let app = if app_bundle_id.trim().is_empty() {
+            "unknown"
+        } else {
+            app_bundle_id.trim()
+        };
+        self.user_store.record_timeline_event(
+            now_ms,
+            &modality,
+            app,
+            final_text,
+            original_text,
+            final_text,
+            0,
+        );
+    }
+
     /// Synchronizes the session's sliding context window (`left_context`, up to 128 chars) with
     /// real surrounding document text observed via `IMKTextInput.attributedSubstring` when idle.
     /// Passing an empty string explicitly clears stale `left_context` (e.g., cursor at start of
