@@ -113,6 +113,7 @@ struct ChimeSettingsView: View {
     @State private var confirmResetEvolution = false
     @State private var confirmCleanVoiceOnDisable = false
     @State private var confirmRemoveVoiceModel = false
+    @State private var confirmDeleteLLMProfile = false
     @State private var selectedVoiceTier: VoiceModelTier = VoiceModelManager.shared.installedTier
     @State private var syncStatusMessage: String?
     @State private var importStatusMessage: String?
@@ -600,45 +601,117 @@ struct ChimeSettingsView: View {
             }
 
             Section("AI 润色与远程 LLM（llm.toml）") {
+                LabeledContent("配置方案") {
+                    HStack(spacing: 8) {
+                        Picker(
+                            "",
+                            selection: Binding(
+                                get: { llmSettings.activeProfileID },
+                                set: { newID in
+                                    if newID != llmSettings.activeProfileID {
+                                        llmSettings.selectProfile(id: newID)
+                                    }
+                                }
+                            )
+                        ) {
+                            ForEach(llmSettings.profiles) { profile in
+                                Text(profile.pickerLabel)
+                                    .tag(profile.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(maxWidth: 220)
+                        .disabled(llmSettings.isBusy || llmSettings.profiles.isEmpty)
+
+                        Button("复制为新配置") {
+                            llmSettings.duplicateActiveProfile()
+                        }
+                        .disabled(llmSettings.isBusy || llmSettings.profiles.isEmpty)
+
+                        Button("删除当前") {
+                            confirmDeleteLLMProfile = true
+                        }
+                        .disabled(
+                            llmSettings.isBusy
+                                || !LLMSettingsStore.canDeleteProfile(
+                                    profileCount: llmSettings.profiles.count
+                                )
+                        )
+                        .help(
+                            llmSettings.profiles.count <= 1
+                                ? LLMSettingsStore.lastProfileDeleteHelp
+                                : "删除当前配置方案"
+                        )
+                        .alert("删除配置方案？", isPresented: $confirmDeleteLLMProfile) {
+                            Button("删除", role: .destructive) {
+                                llmSettings.deleteActiveProfile()
+                            }
+                            Button("取消", role: .cancel) {}
+                        } message: {
+                            Text("确定删除配置方案「\(llmSettings.activeProfileDisplayName)」？删除后至少保留一个配置方案。")
+                        }
+                    }
+                }
+
+                LabeledContent("方案名称") {
+                    TextField("默认配置", text: $llmSettings.activeProfileName)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(llmSettings.isBusy)
+                }
+
+                Text("当前方案：\(llmSettings.activeProfileDisplayName) · 共 \(llmSettings.profiles.count) 个方案")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 Toggle(
                     "启用远程 AI（选中文本润色 / 翻译 / 摘要 / 整句拼音转换）",
                     isOn: $llmSettings.config.enabled
                 )
+                .disabled(llmSettings.isBusy)
 
                 LabeledContent("Base URL") {
                     TextField("http://127.0.0.1:8117/v1", text: $llmSettings.config.base_url)
                         .textFieldStyle(.roundedBorder)
+                        .disabled(llmSettings.isBusy)
                 }
 
                 LabeledContent("模型 ID") {
                     TextField("group/deepseek-flash-a100", text: $llmSettings.config.model)
                         .textFieldStyle(.roundedBorder)
+                        .disabled(llmSettings.isBusy)
                 }
 
                 LabeledContent("API Key") {
                     SecureField("sk-…", text: $llmSettings.config.api_key)
                         .textFieldStyle(.roundedBorder)
+                        .disabled(llmSettings.isBusy)
+                        .help("优先保存到 macOS Keychain（service app.tyrchen.inputmethod.Chime.llm）；迁移失败时保留 llm.toml 明文回退并提示")
                 }
 
                 LabeledContent("Temperature") {
                     TextField("0.3", value: $llmSettings.config.temperature, format: .number)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 120)
+                        .disabled(llmSettings.isBusy)
                 }
 
                 LabeledContent("Max Tokens") {
                     TextField("512", value: $llmSettings.config.max_tokens, format: .number)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 120)
+                        .disabled(llmSettings.isBusy)
                 }
 
                 LabeledContent("网络超时 (ms)") {
                     TextField("15000", value: $llmSettings.config.timeout_ms, format: .number)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 120)
+                        .disabled(llmSettings.isBusy)
                 }
 
                 Toggle("流式预览（SSE 逐字显示结果）", isOn: $llmSettings.config.streaming)
+                    .disabled(llmSettings.isBusy)
 
                 LabeledContent("动作快捷键") {
                     Picker("", selection: $llmSettings.config.action_hotkey) {
@@ -649,16 +722,18 @@ struct ChimeSettingsView: View {
                     .labelsHidden()
                     .pickerStyle(.menu)
                     .frame(width: 180)
+                    .disabled(llmSettings.isBusy)
                 }
 
                 Toggle("拼音停顿后自动生成 AI 整句候选", isOn: $llmSettings.config.auto_pinyin)
+                    .disabled(llmSettings.isBusy)
 
                 LabeledContent("自动拼音延迟 (ms)") {
                     TextField("300", value: $llmSettings.config.auto_pinyin_delay_ms, format: .number)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 120)
                 }
-                .disabled(!llmSettings.config.auto_pinyin)
+                .disabled(llmSettings.isBusy || !llmSettings.config.auto_pinyin)
 
                 LabeledContent("自动拼音最少全拼字母数") {
                     TextField("6", value: $llmSettings.config.auto_pinyin_min_chars, format: .number)
@@ -666,23 +741,19 @@ struct ChimeSettingsView: View {
                         .frame(width: 120)
                         .help("按还原后的全拼字母数计算（双拼同样按全拼计）；至少 2 个音节才触发")
                 }
-                .disabled(!llmSettings.config.auto_pinyin)
+                .disabled(llmSettings.isBusy || !llmSettings.config.auto_pinyin)
 
                 HStack(spacing: 10) {
                     Button(llmSettings.isSaving ? "保存中…" : "保存 AI 配置") {
                         llmSettings.save()
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(
-                        llmSettings.isSaving || llmSettings.isLoading || llmSettings.isTesting
-                    )
+                    .disabled(llmSettings.isBusy)
 
                     Button("重新载入") {
                         llmSettings.load(showReloadMessage: true)
                     }
-                    .disabled(
-                        llmSettings.isSaving || llmSettings.isLoading || llmSettings.isTesting
-                    )
+                    .disabled(llmSettings.isBusy)
 
                     Button(
                         llmSettings.isSaving
@@ -691,18 +762,16 @@ struct ChimeSettingsView: View {
                     ) {
                         llmSettings.saveAndTest()
                     }
-                    .disabled(
-                        llmSettings.isSaving || llmSettings.isLoading || llmSettings.isTesting
-                    )
+                    .disabled(llmSettings.isBusy)
 
-                    if llmSettings.isLoading || llmSettings.isSaving || llmSettings.isTesting {
+                    if llmSettings.isBusy {
                         ProgressView()
                             .controlSize(.small)
                     }
                     Spacer()
                 }
 
-                Text("配置独立保存在 ~/Library/Application Support/Chime/llm.toml（权限 0600），不修改 Chime 原生 config.toml；API Key 仅用于本地请求，不会写入日志。「保存并测试连接」会先校验并保存当前草稿，保存成功后自动发送一条短润色请求测试连接；编辑、保存或重新载入会清空上次测试结果。")
+                Text("API Key 优先保存在 macOS Keychain（service app.tyrchen.inputmethod.Chime.llm）；迁移失败时保留 llm.toml 明文回退并提示。llm.toml 仅保存 active 非敏感配置 + keychain_account；配置方案保存于 ~/Library/Application Support/Chime/llm_profiles.json（权限 0600，不含 API Key）。不修改 Chime 原生 config.toml。「保存并测试连接」会先校验并保存当前草稿（含 Keychain/方案），保存成功后自动发送一条短润色请求测试连接；编辑、保存或重新载入会清空上次测试结果；「重新载入」会从配置方案文件与 llm.toml 同步当前方案并回写一致的 llm.toml。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 

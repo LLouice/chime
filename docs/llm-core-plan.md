@@ -60,7 +60,7 @@
 ### 未覆盖风险与 Phase 2 关注点
 - **未在真实 IMK 宿主内做 UI 端到端手测**：按约束未替换已安装的 `Chime.app` 或重启输入法；Swift 侧只验证了编译与现有单测。需构建并安装新包后手测菜单、选区读取、预览面板、Enter/Esc 与撤销（单次 `insertText` 应产生单步 Cmd+Z）。
 - 已安装的 `Chime.app` 仍是 v0.43.1，不含本次功能；本机真实 `llm.toml` 为机器本地配置，需要复制/重建到其他机器。
-- API key 明文保存在 `llm.toml`（仅靠 `0600` 权限保护），尚未接入 Keychain；Swift/CLI 未回显 key。
+- Phase 1 时 API key 明文保存在 `llm.toml`（仅靠 `0600` 权限保护）；M2c 已迁移到 macOS Keychain（`api_key=""` + `keychain_account`），旧文件仍兼容读取，见下方 M2c 结果。
 - 请求为非流式（`stream: false`），Esc 仅取消 UI 会话并忽略结果，无法中断已发出的 HTTP 请求；超时由 `timeout_ms`（默认 15s）控制。
 - 目前无 diff 预览、多轮追问、缓存、防抖；选区上限 Swift 侧为 4000 UTF-16 单元，CLI 未限制。润色结果直接替换选区，依赖 range+文本双重校验防误覆盖。
 - 仅支持选区润色/本次 CLI/FFI 验证的整句拼音转换；整句拼音尚未接入候选/预编辑路径。
@@ -125,7 +125,7 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - `dist/Chime.app` 为本地 ad-hoc 签名测试包，未做 Developer ID 公证；正式替换前可按需重签。
 - 整句拼音目前是选区入口，不读取活动 preedit/候选路径；后续将接入独立 AI 输入模式并保留 Rime 快路径。
 - SSE 流式仅在核心 crate + CLI；FFI/Swift 仍走非流式，Esc 只取消 UI 并忽略迟到结果，无法中断已发出的 HTTP；timeout 覆盖整个请求（长流不会按分片重置）。
-- API key 明文存 `llm.toml`（0600），尚未接 Keychain；未做 diff 预览、缓存、防抖、多轮追问、上下文策略与识别（语音/OCR）能力。
+- M1 时 API key 明文存 `llm.toml`（0600），M2c 已接 Keychain；diff/备选/M2b1 双拼已在后续里程碑完成；多轮追问、上下文策略与识别（语音/OCR）等仍待后续。
 - 当前分支提交尚未 `ovnfs land` 回主 clone；交付后可按需执行 `ovnfs land llm-ai-core`。
 - M1a 流式取消时底层 reader 线程可能阻塞到下一 delta 或 `timeout_ms` 才回收（final 已在 ~25ms 返回，不影响 UI）；未知文档长度宿主仅左侧窗口并标记 truncated；M1b 前 `auto_pinyin*` 字段仅持久化、尚无消费者。
 
@@ -149,7 +149,7 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 
 ## 安装状态与回滚说明（2026-12-24；为解锁后真机验证覆盖）
 
-- 当前 `~/Library/Input Methods/Chime.app` 为最新 M1a+M1b+M2a+M2b1 构建（2026-12-24 02:39:27 安装，二进制 SHA-256 `2fdcf85d…` 与 `dist/Chime.app` 一致，PID 55740 运行中）；当前输入源已切到 `app.tyrchen.inputmethod.Chime.Pinyin`。
+- 当前 `~/Library/Input Methods/Chime.app` 为最新 M2c 构建（2026-12-24 11:28:38 安装，二进制 SHA-256 `57e882eb…` 与 `dist/Chime.app` 一致，PID 60787 运行中）；当前输入源为 `app.tyrchen.inputmethod.Chime.Pinyin`。
 - 覆盖原因：总体目标原要求不覆盖已安装 App，但为解锁后直接在真机验证 M1a（Option+Return 胶囊/流式）与 M1b（自动整句 Tab 上屏），经前序授权保留最新构建安装；官方 `v0.43.1` 与 M0 备份均在 `~/Library/Application Support/Chime/backups/`，可一键回滚：
   `ditto "$HOME/Library/Application Support/Chime/backups/Chime-v0.43.1-official-20261224.app" "$HOME/Library/Input Methods/Chime.app"`（重启 Chime 即可）。
 - 真实配置未改：`config.toml`（1484 bytes，mtime `2026-12-23 23:23:38`）与 `llm.toml`（0600，215 bytes，mtime `2026-12-24 01:18:19`，key 未打印）均未被本次构建/安装修改。
@@ -169,9 +169,17 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - 双盲 review（2 路）修复：`lo` 歧义选长音节、英文/代码误展开、奇数尾键误补全/提前触发、raw-first 上下文、测试语义失真；`cargo test -p chime-core` 56、`cargo test -p chime-llm` 18、`cargo test -p chime-ffi --lib llm` 17、`swift test` 123、core/FFI/clippy/fmt/check、`swift build`、`make swift-build` 均通过。
 - 已知边界：双拼全拼还原为 best-effort（歧义对取更长规范音节，无 apostrophe 时仍可能忽略引擎实际最短分词/简拼；未完成单键不触发）；锁屏无真机 Xiaohe/Ziranma/Microsoft 输入、pill/Tab/取消/上下文手测；转换上下文、Keychain、多 provider profile 仍待 M2 后续。
 
+## M2c 实施结果（2026-12-24，observed；真机迁移与 runtime-key AI 冒烟通过）
+
+- Keychain：Swift Security framework 封装 `LLMKeychainStore`（service `app.tyrchen.inputmethod.Chime.llm`，account=profile UUID，`kSecAttrAccessibleAfterFirstUnlock`）；真实迁移把原 `llm.toml` 明文 key 写入 Keychain，并重写 `llm.toml` 为 `api_key = ""` + `keychain_account = E2314DA9-…`；`llm_profiles.json` 0600 生成（383 bytes，无 key）；备份 `~/Library/Application Support/Chime/backups/llm-pre-m2c-20261224-112721.toml`。
+- 多 provider profile：`LLMProviderProfile`/`LLMProfilesDocument`、`LLMProfilesStore`（原子写 0600、损坏备份 `.corrupt-<timestamp>`、迁移/回退/重试）；`LLMSettingsStore` 新增 profiles/activeProfileID/activeProfileName、select/duplicate/delete、切换前自动保存有效草稿、缺 Key 方案可切换后补填、名称去重、记录回滚、runtime key 同步；Settings AI 区新增配置方案 Picker/复制/删除确认/方案名称与 Keychain 说明，busy 禁用字段。
+- Rust：`LlmConfig.keychain_account`；`lookup_keychain_secret`（`/usr/bin/security` + 2s 超时 + 清晰 Keychain 错误）；FFI `chime_llm_set_runtime_api_key(api_key, config_path)` 进程内按 path 覆盖，runtime 优先于 inline/Keychain；错误脱敏覆盖 runtime/inline/Keychain，runtime 非空时不再 spawn security；save 空 key+account 用 runtime/lookup 校验但落盘保留空 key+account。
+- 验证：`cargo test -p chime-core`（core tests 基线）、`cargo test -p chime-llm` 24、`cargo test -p chime-ffi --lib llm` 22、`swift test` 151（0 failures）、clippy/fmt/check、`swift build`、`make swift-build` 通过；真实 app 迁移后无 SecurityAgent 提示，真机 TextEdit 触发润色请求成功（543ms，日志 `AI polish completed`），真实 CLI Keychain fallback 用临时 `-A` item 冒烟 `ni'hao` → `你好` 后清理；临时项已清理，配置备份保留。
+- 已知边界：CLI 独立进程通过 `/usr/bin/security` 读取 Swift 创建的 Keychain item 首次可能触发系统授权提示（App 内走 runtime key 不触发；`security` 查询已加 2s 超时）；多 provider 设置 UI 的 Picker 切换/复制/删除确认/名称编辑仅 headless/逻辑测试，未真机逐一操作；损坏 profiles/Keychain 拒绝等异常 UI 未真机验证；旧 app 回滚不认识空 api_key+keychain_account（回滚需用备份 llm.toml）。
+
 ## 后续待办
 
-- 解锁后（最新 M2b1 bundle 已装）手测 M1a/M1b/M2a/M2b1：选 Chime 输入源 → TextEdit 输入/撤销 → Option+Return 胶囊 → 2/3/4/5 任务流式预览 → Esc 取消 → 换一个/备选计数/动作热键循环 → diff 颜色/滚动/点击复制 → 点击外部/超时关闭 → 设置页完整字段保存/测试连接；拼音停顿出现「✨ AI 整句」→ Tab 采用 → Space/数字/方向键/鼠标点候选/切换应用/全拼与双拼/安全输入无回归。
+- 真机已补测 M1a/M1b/M2a 主交互（Option+Return 当前句胶囊、润色流式预览 448ms、Option+Return 循环备选、Enter 替换/Cmd+Z、Esc 取消、`nihaoshijie`→「✨ AI 整句 你好世界」→ Tab 上屏/撤销）；M2c 已冒烟迁移与 runtime-key 润色；仍待补测：双拼真机输入、M2a diff 颜色视觉、设置页多方案 Picker/复制/删除确认/名称编辑/损坏恢复、跨宿主（Chrome/Notes/Terminal）。
 - M2 补真实认证宿主回归与性能优化。
-- M2 引入 Keychain、多 provider profile、润色风格/解释模式、个人记忆与更多识别能力；语音/多宿主深度打磨。
+- M2 引入润色风格/解释模式、个人记忆、增量转换与更多识别能力；语音/多宿主深度打磨。
 - 引入更多识别/上下文能力，持续对标 UnimeType 产品特性。

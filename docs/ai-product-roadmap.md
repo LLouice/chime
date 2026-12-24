@@ -61,7 +61,7 @@ Chime 已经拥有成熟、低延迟的中文拼音输入底座（Rime/神经拼
 - **润色风格菜单**：仅改错字语法 / 口语去水精简 / 职场专业 / 委婉高情商 / 换语言；设置中可选默认风格。
 - **解释模式**：只读浮层，速览 / 生词 / 潜台词分层；支持选中内容、当前句、剪贴板；多语言输出。
 - **增量转换与个人记忆**：末尾续写只转换新增片段；记住人名/专有词/永不转换英文词；按应用偏好。
-- **Keychain 与多 provider profile**：API key 移入 Keychain，settings 支持多个模型配置与快速切换；真正的流式取消/长连接与缓存。
+- **Keychain 与多 provider profile（M2c 已完成代码/headless + 真机迁移/AI 冒烟；设置 UI 多方案手测待补）**：API key 移入 macOS Keychain（service `app.tyrchen.inputmethod.Chime.llm`，account=profile UUID；`kSecAttrAccessibleAfterFirstUnlock`）；`llm.toml` 只存 active 非敏感配置+`keychain_account`（api_key 空），`llm_profiles.json` 0600 存多方案（不含 key）；设置页 Picker 切换/复制/删除确认/改名，切换自动保存有效草稿并 materialize `llm.toml`，缺 Key 方案可切换后补填保存；旧明文 key 首次无感迁移，失败保留明文回退并提示，损坏 profiles 自动备份；App 内 FFI 通过 runtime API key override 工作，不 spawn `/usr/bin/security`（避免授权弹窗），CLI 保留 keychain fallback + 2s timeout；Rust 24/FFI 22/Swift 151 tests 全绿；真实迁移 + runtime key polish（543ms）与 CLI Keychain fallback 冒烟通过。
 - **识别能力**：语音 LLM 润色/翻译、可选 OCR 识图，与 Chime 现有语音/本地模型编排；本地快路径 + 远程强能力路由。
 
 ### M3：稳定性与体验抛光

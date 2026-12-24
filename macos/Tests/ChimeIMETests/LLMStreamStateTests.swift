@@ -279,12 +279,16 @@ final class LLMStreamStateTests: XCTestCase {
 
     @MainActor
     func testEnsureLoadedLoadsOnceWithoutRepeating() async {
+        let ctx = makeLLMTestProfilesContext()
+        defer { ctx.cleanup() }
         let config = LLMConfigDTO.default
         let service = LLMTestService(fetchedConfig: config)
         let store = LLMSettingsStore(
             fetchConfig: { service.fetch() },
             persistConfig: { service.persist($0) },
-            runConnectionTest: { service.test() }
+            runConnectionTest: { service.test() },
+            profilesFileURL: ctx.fileURL,
+            keychain: ctx.keychain
         )
         XCTAssertFalse(store.isLoaded)
         store.ensureLoaded()
@@ -302,6 +306,8 @@ final class LLMStreamStateTests: XCTestCase {
     func testEnsureLoadedRetriesAfterFailureThenCaches() async {
         var loaded = LLMConfigDTO.default
         loaded.action_hotkey = "option_space"
+        let ctx = makeLLMTestProfilesContext()
+        defer { ctx.cleanup() }
         let service = LLMTestService(
             fetchedConfig: loaded,
             fetchError: "读取 AI 配置失败",
@@ -310,7 +316,9 @@ final class LLMStreamStateTests: XCTestCase {
         let store = LLMSettingsStore(
             fetchConfig: { service.fetch() },
             persistConfig: { service.persist($0) },
-            runConnectionTest: { service.test() }
+            runConnectionTest: { service.test() },
+            profilesFileURL: ctx.fileURL,
+            keychain: ctx.keychain
         )
 
         store.ensureLoaded()
@@ -333,9 +341,12 @@ final class LLMStreamStateTests: XCTestCase {
 
     @MainActor
     func testSaveAndTestSavesDraftThenTestsAndClearsOnEdit() async throws {
+        let ctx = makeLLMTestProfilesContext()
+        defer { ctx.cleanup() }
         var draft = LLMConfigDTO.default
         draft.enabled = true
         draft.api_key = "sk-test"
+        draft.keychain_account = "test-profile-id"
         draft.action_hotkey = "option_space"
         draft.auto_pinyin_delay_ms = 450
         draft.auto_pinyin_min_chars = 8
@@ -346,12 +357,14 @@ final class LLMStreamStateTests: XCTestCase {
         let store = LLMSettingsStore(
             fetchConfig: { service.fetch() },
             persistConfig: { service.persist($0) },
-            runConnectionTest: { service.test() }
+            runConnectionTest: { service.test() },
+            profilesFileURL: ctx.fileURL,
+            keychain: ctx.keychain
         )
         store.config = draft
         store.saveAndTest()
         await waitUntil {
-            !store.isSaving && !store.isLoading && !store.isTesting && service.testCalls == 1
+            !store.isBusy && service.testCalls == 1
         }
 
         XCTAssertEqual(service.persistCalls, 1)
@@ -367,7 +380,11 @@ final class LLMStreamStateTests: XCTestCase {
 
         let savedJSON = try XCTUnwrap(service.lastSavedJSON)
         let decoded = try JSONDecoder().decode(LLMConfigDTO.self, from: Data(savedJSON.utf8))
-        XCTAssertEqual(decoded, draft)
+        var expectedSaved = draft
+        expectedSaved.api_key = ""
+        expectedSaved.keychain_account = store.activeProfileID
+        XCTAssertEqual(decoded, expectedSaved)
+        XCTAssertEqual(ctx.backend.value(for: store.activeProfileID), "sk-test")
 
         // Editing the draft clears any stale test result.
         var edited = store.config
@@ -395,11 +412,15 @@ final class LLMStreamStateTests: XCTestCase {
 
     @MainActor
     func testSaveAndTestValidationFailureSkipsPersistAndTest() async {
+        let ctx = makeLLMTestProfilesContext()
+        defer { ctx.cleanup() }
         let service = LLMTestService(fetchedConfig: LLMConfigDTO.default)
         let store = LLMSettingsStore(
             fetchConfig: { service.fetch() },
             persistConfig: { service.persist($0) },
-            runConnectionTest: { service.test() }
+            runConnectionTest: { service.test() },
+            profilesFileURL: ctx.fileURL,
+            keychain: ctx.keychain
         )
         var draft = LLMConfigDTO.default
         draft.enabled = true
@@ -422,6 +443,8 @@ final class LLMStreamStateTests: XCTestCase {
 
     @MainActor
     func testSaveAndTestSaveFailureSkipsTestAndKeepsDraft() async {
+        let ctx = makeLLMTestProfilesContext()
+        defer { ctx.cleanup() }
         let service = LLMTestService(
             fetchedConfig: LLMConfigDTO.default,
             persistResponse: LLMFfiResponse(ok: false, text: "", error: "AI 配置 JSON 格式错误")
@@ -429,7 +452,9 @@ final class LLMStreamStateTests: XCTestCase {
         let store = LLMSettingsStore(
             fetchConfig: { service.fetch() },
             persistConfig: { service.persist($0) },
-            runConnectionTest: { service.test() }
+            runConnectionTest: { service.test() },
+            profilesFileURL: ctx.fileURL,
+            keychain: ctx.keychain
         )
         var draft = LLMConfigDTO.default
         draft.enabled = true
@@ -438,7 +463,7 @@ final class LLMStreamStateTests: XCTestCase {
 
         store.saveAndTest()
         await waitUntil {
-            !store.isSaving && !store.isLoading && !store.isTesting && service.persistCalls == 1
+            !store.isBusy && service.persistCalls == 1
         }
 
         XCTAssertTrue(store.statusIsError)

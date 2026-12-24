@@ -49,6 +49,7 @@ public struct LLMConfigDTO: Codable, Sendable, Equatable {
     public var auto_pinyin: Bool
     public var auto_pinyin_delay_ms: UInt32
     public var auto_pinyin_min_chars: UInt32
+    public var keychain_account: String
 
     public static let `default` = LLMConfigDTO(
         enabled: false,
@@ -62,7 +63,8 @@ public struct LLMConfigDTO: Codable, Sendable, Equatable {
         action_hotkey: LLMActionHotkey.optionReturn.rawValue,
         auto_pinyin: true,
         auto_pinyin_delay_ms: 300,
-        auto_pinyin_min_chars: 6
+        auto_pinyin_min_chars: 6,
+        keychain_account: ""
     )
 
     public init(
@@ -77,7 +79,8 @@ public struct LLMConfigDTO: Codable, Sendable, Equatable {
         action_hotkey: String = LLMActionHotkey.optionReturn.rawValue,
         auto_pinyin: Bool = true,
         auto_pinyin_delay_ms: UInt32 = 300,
-        auto_pinyin_min_chars: UInt32 = 6
+        auto_pinyin_min_chars: UInt32 = 6,
+        keychain_account: String = ""
     ) {
         self.enabled = enabled
         self.base_url = base_url
@@ -91,6 +94,7 @@ public struct LLMConfigDTO: Codable, Sendable, Equatable {
         self.auto_pinyin = auto_pinyin
         self.auto_pinyin_delay_ms = auto_pinyin_delay_ms
         self.auto_pinyin_min_chars = auto_pinyin_min_chars
+        self.keychain_account = keychain_account
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -106,6 +110,7 @@ public struct LLMConfigDTO: Codable, Sendable, Equatable {
         case auto_pinyin
         case auto_pinyin_delay_ms
         case auto_pinyin_min_chars
+        case keychain_account
     }
 
     public init(from decoder: Decoder) throws {
@@ -127,6 +132,8 @@ public struct LLMConfigDTO: Codable, Sendable, Equatable {
             ?? fallback.auto_pinyin_delay_ms
         self.auto_pinyin_min_chars = try c.decodeIfPresent(UInt32.self, forKey: .auto_pinyin_min_chars)
             ?? fallback.auto_pinyin_min_chars
+        self.keychain_account = try c.decodeIfPresent(String.self, forKey: .keychain_account)
+            ?? fallback.keychain_account
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -143,6 +150,7 @@ public struct LLMConfigDTO: Codable, Sendable, Equatable {
         try c.encode(auto_pinyin, forKey: .auto_pinyin)
         try c.encode(auto_pinyin_delay_ms, forKey: .auto_pinyin_delay_ms)
         try c.encode(auto_pinyin_min_chars, forKey: .auto_pinyin_min_chars)
+        try c.encode(keychain_account, forKey: .keychain_account)
     }
 }
 
@@ -199,6 +207,42 @@ public enum LLMConfigCodec {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         guard let data = try? encoder.encode(config) else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+
+    /// Installs or clears the process-local runtime API key override used by the Rust FFI
+    /// (avoids spawning `/usr/bin/security` for config_json / apply / save). Passing nil or an
+    /// empty/whitespace-only key clears the override. The key is copied by the FFI and never logged.
+    public static func setRuntimeAPIKey(_ key: String?, configPath: String? = nil) {
+        let normalizedKey: String?
+        if let key, !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            normalizedKey = key
+        } else {
+            normalizedKey = nil
+        }
+        let normalizedPath: String?
+        if let configPath, !configPath.isEmpty {
+            normalizedPath = configPath
+        } else {
+            normalizedPath = nil
+        }
+        switch (normalizedKey, normalizedPath) {
+        case let (key?, path?):
+            key.withCString { keyC in
+                path.withCString { pathC in
+                    chime_llm_set_runtime_api_key(keyC, pathC)
+                }
+            }
+        case let (key?, nil):
+            key.withCString { keyC in
+                chime_llm_set_runtime_api_key(keyC, nil)
+            }
+        case let (nil, path?):
+            path.withCString { pathC in
+                chime_llm_set_runtime_api_key(nil, pathC)
+            }
+        case (nil, nil):
+            chime_llm_set_runtime_api_key(nil, nil)
+        }
     }
 
     /// Consumes an owned C string returned by `chime_llm_*` into a unified response.
@@ -417,6 +461,50 @@ public enum LLMTask: String, CaseIterable, Sendable {
     }
 }
 
+private struct LLMRefreshSnapshot: Sendable {
+    let config: LLMConfigDTO?
+    let error: String?
+    let bootstrap: LLMProfilesBootstrapOutcome?
+}
+
+private enum LLMSaveProfileOutcome: Sendable {
+    case success(profile: LLMProviderProfile, profiles: [LLMProviderProfile], activeProfileID: String)
+    case failure(String)
+}
+
+private enum LLMProfileOperationOutcome: Sendable {
+    case success(key: String, missingKey: Bool)
+    case failure(String)
+}
+
+private final class LLMRuntimeKeyTracker: @unchecked Sendable {
+    var lastKey: String?
+}
+
+private struct LLMDraftSavePlan: Sendable {
+    let config: LLMConfigDTO
+    let profile: LLMProviderProfile
+    let profiles: [LLMProviderProfile]
+    let document: LLMProfilesDocument
+    let materializedJSON: String
+}
+
+private enum LLMDraftSavePlanResult: Sendable {
+    case success(LLMDraftSavePlan)
+    case failure(String)
+}
+
+private enum LLMSelectProfileOutcome: Sendable {
+    case failureStageA(String)
+    case failureStageB(String)
+    case switched(
+        profile: LLMProviderProfile,
+        targetKey: String,
+        profiles: [LLMProviderProfile],
+        missingKey: Bool
+    )
+}
+
 /// MainActor settings store for editing/saving `llm.toml` from the SwiftUI settings window.
 /// All FFI calls run off the main thread and the API key is never logged.
 @MainActor
@@ -426,6 +514,7 @@ public final class LLMSettingsStore: ObservableObject {
     typealias ConfigFetcher = @Sendable () -> (config: LLMConfigDTO?, error: String?)
     typealias ConfigPersister = @Sendable (String) -> LLMFfiResponse
     typealias ConnectionTester = @Sendable () -> LLMFfiResponse
+    typealias RuntimeKeySetter = @Sendable (String?) -> Void
 
     @Published public var config: LLMConfigDTO = .default {
         didSet {
@@ -442,10 +531,46 @@ public final class LLMSettingsStore: ObservableObject {
     @Published public private(set) var isTesting = false
     @Published public private(set) var testSucceeded: Bool?
     @Published public private(set) var testMessage: String?
+    @Published public private(set) var profiles: [LLMProviderProfile] = []
+    @Published public private(set) var activeProfileID: String = ""
+    @Published public var activeProfileName: String = "" {
+        didSet {
+            if !isApplyingLoadedConfig, activeProfileName != oldValue {
+                clearTestResult()
+            }
+        }
+    }
+    @Published public private(set) var isManagingProfiles = false
+
+    public var activeProfile: LLMProviderProfile? {
+        profiles.first(where: { $0.id == activeProfileID })
+    }
+
+    public var activeProfileDisplayName: String {
+        let trimmed = activeProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if let activeProfile { return activeProfile.displayName }
+        return "默认配置"
+    }
+
+    public var isBusy: Bool {
+        isLoading || isSaving || isTesting || isManagingProfiles
+    }
+
+    public nonisolated static let lastProfileDeleteHelp = "至少保留一个配置方案"
+
+    public nonisolated static func canDeleteProfile(profileCount: Int) -> Bool {
+        profileCount > 1
+    }
 
     private let fetchConfigImpl: ConfigFetcher
     private let persistConfigImpl: ConfigPersister
     private let runConnectionTestImpl: ConnectionTester
+    private let profilesStore: LLMProfilesStore
+    private let injectedRuntimeKeySetter: RuntimeKeySetter?
+    private let usesRealFFI: Bool
+    private let fetchConfigWasInjected: Bool
+    private let runtimeKeySetterWasInjected: Bool
 
     private var loadTask: Task<Void, Never>?
     private var saveTask: Task<Void, Never>?
@@ -457,11 +582,19 @@ public final class LLMSettingsStore: ObservableObject {
     init(
         fetchConfig: ConfigFetcher? = nil,
         persistConfig: ConfigPersister? = nil,
-        runConnectionTest: ConnectionTester? = nil
+        runConnectionTest: ConnectionTester? = nil,
+        profilesFileURL: URL = LLMProfilesStore.defaultFileURL,
+        keychain: LLMKeychainStore = LLMKeychainStore(),
+        runtimeKeySetter: RuntimeKeySetter? = nil
     ) {
         self.fetchConfigImpl = fetchConfig ?? { Self.fetchConfig() }
         self.persistConfigImpl = persistConfig ?? { Self.persist(configJSON: $0) }
         self.runConnectionTestImpl = runConnectionTest ?? { Self.runConnectionTest() }
+        self.profilesStore = LLMProfilesStore(fileURL: profilesFileURL, keychain: keychain)
+        self.injectedRuntimeKeySetter = runtimeKeySetter
+        self.usesRealFFI = fetchConfig == nil || persistConfig == nil || runConnectionTest == nil
+        self.fetchConfigWasInjected = fetchConfig != nil
+        self.runtimeKeySetterWasInjected = runtimeKeySetter != nil
     }
 
     /// Clears the previous connection-test result (called on edits, save, and reload).
@@ -475,51 +608,66 @@ public final class LLMSettingsStore: ObservableObject {
     /// without blocking typing. Safe to call repeatedly (e.g. on every activateServer).
     /// A failed load leaves `isLoaded == false` so the next call retries.
     public func ensureLoaded() {
-        guard !isLoaded, !isLoading, !isSaving, !isTesting else { return }
+        guard !isLoaded, !isBusy else { return }
         refresh(successMessage: nil)
     }
 
     /// Loads `llm.toml` via `chime_llm_config_json(nil)` on a background thread.
     /// `showReloadMessage` is used by the explicit reload button and after a successful save.
     public func load(showReloadMessage: Bool = false) {
-        guard !isLoading, !isSaving, !isTesting else { return }
-        refresh(successMessage: showReloadMessage ? "已从 llm.toml 重新载入 AI 配置" : nil)
+        guard !isBusy else { return }
+        refresh(successMessage: showReloadMessage ? "已重新载入配置方案并同步 llm.toml" : nil)
     }
 
     /// Validates and saves the current draft via `chime_llm_save_config_json` off the main thread.
-    /// On failure the draft stays intact so the user can fix it without losing edits; the Rust
-    /// layer leaves the existing `llm.toml` untouched on validation errors.
+    /// The active profile's API Key is stored in Keychain; `llm.toml` receives an empty `api_key`
+    /// plus `keychain_account = <profile id>`. On failure the draft and previous profiles/keychain
+    /// state stay intact so the user can fix it without losing edits.
     public func save() {
-        guard !isSaving, !isTesting, !isLoading else { return }
+        guard !isBusy else { return }
         clearTestResult()
-        if let validationError = LLMConfigValidator.validationError(for: config) {
+        let plan: LLMDraftSavePlan
+        switch makeDraftSavePlan() {
+        case .failure(let message):
             statusIsError = true
-            statusMessage = validationError
+            statusMessage = message
             return
+        case .success(let value):
+            plan = value
         }
-        guard let json = LLMConfigCodec.encodeConfig(config) else {
-            statusIsError = true
-            statusMessage = "无法编码 AI 配置"
-            return
-        }
+        let savedPlan = plan
         let shouldTestAfterSave = pendingTestAfterSave
         pendingTestAfterSave = false
         isSaving = true
         statusMessage = nil
+
+        let profilesStore = self.profilesStore
         let persister = persistConfigImpl
+        let runtimeSet = makeRuntimeKeySetter()
         saveTask = Task { [weak self] in
-            let response = await Task.detached(priority: .userInitiated) {
-                persister(json)
+            let outcome = await Task.detached(priority: .userInitiated) { () -> LLMSaveProfileOutcome in
+                Self.performDraftSave(
+                    plan: savedPlan,
+                    store: profilesStore,
+                    persist: persister,
+                    runtimeSet: runtimeSet
+                )
             }.value
             guard let self else { return }
             self.isSaving = false
             self.saveTask = nil
-            if response.ok {
+            switch outcome {
+            case .success(let profile, let newProfiles, let activeID):
+                self.isApplyingLoadedConfig = true
+                self.profiles = newProfiles
+                self.activeProfileID = activeID
+                self.activeProfileName = profile.name
+                self.isApplyingLoadedConfig = false
                 let message = shouldTestAfterSave ? "AI 配置已保存" : "AI 配置已保存并生效"
                 self.refresh(successMessage: message, testAfterLoad: shouldTestAfterSave)
-            } else {
+            case .failure(let message):
                 self.statusIsError = true
-                self.statusMessage = response.errorMessage ?? "保存 AI 配置失败"
+                self.statusMessage = message
             }
         }
     }
@@ -528,7 +676,7 @@ public final class LLMSettingsStore: ObservableObject {
     /// connection test against the freshly saved config. Failures show the save error and skip
     /// the test, keeping the draft intact.
     public func saveAndTest() {
-        guard !isSaving, !isTesting, !isLoading else { return }
+        guard !isBusy else { return }
         pendingTestAfterSave = true
         save()
         if !isSaving {
@@ -536,19 +684,456 @@ public final class LLMSettingsStore: ObservableObject {
         }
     }
 
+    /// Switches the active provider profile: applies its connection fields + Keychain key to the
+    /// draft (preserving global fields), updates profiles JSON, and materializes `llm.toml`.
+    /// Rolls back profiles file/keychain on failure.
+    public func selectProfile(id: String) {
+        guard !isBusy else { return }
+        guard let target = profiles.first(where: { $0.id == id }) else {
+            statusIsError = true
+            statusMessage = "配置方案不存在"
+            return
+        }
+        guard target.id != activeProfileID else { return }
+        clearTestResult()
+
+        // Save the current draft first; invalid draft aborts the switch without losing edits.
+        let plan: LLMDraftSavePlan
+        switch makeDraftSavePlan() {
+        case .failure(let message):
+            statusIsError = true
+            statusMessage = message
+            return
+        case .success(let value):
+            plan = value
+        }
+        let targetProfile = plan.profiles.first(where: { $0.id == target.id }) ?? target
+        let targetDocument = LLMProfilesDocument(
+            active_profile_id: targetProfile.id,
+            profiles: plan.profiles
+        )
+        guard let targetMaterializedJSON = Self.materializedConfigJSON(
+            config: plan.config,
+            profile: targetProfile,
+            keychainAccount: targetProfile.id
+        ) else {
+            statusIsError = true
+            statusMessage = "无法编码 AI 配置"
+            return
+        }
+
+        isManagingProfiles = true
+        statusIsError = false
+        statusMessage = nil
+        let profilesStore = self.profilesStore
+        let persister = persistConfigImpl
+        let runtimeSet = makeRuntimeKeySetter()
+        let savePlan = plan
+        let selectedTarget = targetProfile
+        let targetDoc = targetDocument
+        let targetJSON = targetMaterializedJSON
+
+        Task { [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) { () -> LLMSelectProfileOutcome in
+                let saved = Self.performDraftSave(
+                    plan: savePlan,
+                    store: profilesStore,
+                    persist: persister,
+                    runtimeSet: runtimeSet
+                )
+                if case .failure(let message) = saved {
+                    return .failureStageA(message)
+                }
+
+                let targetKeyResult = Self.readKeychainResult(profilesStore, account: selectedTarget.id)
+                let targetKey: String?
+                switch targetKeyResult {
+                case .value(let value):
+                    targetKey = value
+                case .missing:
+                    targetKey = nil
+                case .failure(let message):
+                    return .failureStageB("读取 Keychain 失败：\(message)")
+                }
+
+                do {
+                    try profilesStore.save(targetDoc)
+                } catch {
+                    return .failureStageB(error.localizedDescription)
+                }
+
+                guard let targetKey else {
+                    runtimeSet(nil)
+                    return .switched(
+                        profile: selectedTarget,
+                        targetKey: "",
+                        profiles: savePlan.profiles,
+                        missingKey: true
+                    )
+                }
+
+                runtimeSet(targetKey)
+                let response = persister(targetJSON)
+                guard response.ok else {
+                    Self.rollbackProfilesFile(profilesStore, previous: .document(savePlan.document))
+                    runtimeSet(savePlan.config.api_key)
+                    return .failureStageB(response.errorMessage ?? "切换配置方案失败")
+                }
+                return .switched(
+                    profile: selectedTarget,
+                    targetKey: targetKey,
+                    profiles: savePlan.profiles,
+                    missingKey: false
+                )
+            }.value
+            guard let self else { return }
+            self.isManagingProfiles = false
+            switch outcome {
+            case .failureStageA(let message):
+                self.statusIsError = true
+                self.statusMessage = message
+            case .failureStageB(let message):
+                self.isApplyingLoadedConfig = true
+                self.profiles = savePlan.profiles
+                self.activeProfileID = savePlan.profile.id
+                self.activeProfileName = savePlan.profile.name
+                var savedConfig = savePlan.config
+                savedConfig.keychain_account = savePlan.profile.id
+                self.config = savedConfig
+                self.isApplyingLoadedConfig = false
+                self.clearTestResult()
+                self.statusIsError = true
+                self.statusMessage = message
+            case .switched(let profile, let targetKey, let newProfiles, let missingKey):
+                var newConfig = savePlan.config
+                profile.applying(to: &newConfig)
+                newConfig.api_key = targetKey
+                newConfig.keychain_account = profile.id
+                self.isApplyingLoadedConfig = true
+                self.profiles = newProfiles
+                self.activeProfileID = profile.id
+                self.activeProfileName = profile.displayName
+                self.config = newConfig
+                self.isApplyingLoadedConfig = false
+                self.clearTestResult()
+                if missingKey {
+                    self.statusIsError = true
+                    self.statusMessage = "已切换到配置方案：\(profile.displayName)（方案缺少 API Key，请填写后保存）"
+                } else {
+                    self.statusIsError = false
+                    self.statusMessage = "已切换到配置方案：\(profile.displayName)"
+                }
+            }
+        }
+    }
+
+    /// Duplicates the active draft as a new profile (copying its Keychain API Key to a fresh
+    /// account), switches to it, persists profiles JSON, and materializes `llm.toml`.
+    public func duplicateActiveProfile() {
+        guard !isBusy else { return }
+        clearTestResult()
+        isManagingProfiles = true
+        statusIsError = false
+        statusMessage = nil
+
+        let currentConfig = config
+        let existingActive = profiles.first(where: { $0.id == activeProfileID })
+        let baseName = resolvedActiveProfileName(fallback: existingActive?.name ?? "默认配置")
+        var baseProfiles = profiles
+        let baseID: String
+        if let existingActive {
+            baseID = existingActive.id
+        } else {
+            let account = currentConfig.keychain_account
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            baseID = account.isEmpty ? UUID().uuidString : account
+            if !baseProfiles.contains(where: { $0.id == baseID }) {
+                baseProfiles.append(
+                    LLMProviderProfile(id: baseID, name: baseName, config: currentConfig)
+                )
+            }
+        }
+        var newID = UUID().uuidString
+        while baseProfiles.contains(where: { $0.id == newID }) {
+            newID = UUID().uuidString
+        }
+        let createdID = newID
+        let newName = Self.nextCopyProfileName(
+            base: baseName,
+            existing: baseProfiles.map(\.displayName)
+        )
+        let newProfile = LLMProviderProfile(id: createdID, name: newName, config: currentConfig)
+        let newProfiles = baseProfiles + [newProfile]
+        let newDocument = LLMProfilesDocument(
+            active_profile_id: createdID,
+            profiles: newProfiles
+        )
+        guard let materializedJSON = Self.materializedConfigJSON(
+            config: currentConfig,
+            profile: newProfile,
+            keychainAccount: createdID
+        ) else {
+            isManagingProfiles = false
+            statusIsError = true
+            statusMessage = "无法编码 AI 配置"
+            return
+        }
+        let draftKey = currentConfig.api_key
+        let hasDraftKey = !draftKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let profilesStore = self.profilesStore
+        let persister = persistConfigImpl
+        let runtimeSet = makeRuntimeKeySetter()
+        let copiedID = createdID
+        let copiedProfile = newProfile
+        let copiedProfiles = newProfiles
+        let copiedName = newName
+        let copiedDocument = newDocument
+        let baseAccountID = baseID
+
+        Task { [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) { () -> LLMProfileOperationOutcome in
+                let previousFile = profilesStore.loadResult()
+                if case .failure(let message) = previousFile {
+                    return .failure(message)
+                }
+                let previousSavedKeyResult = Self.readKeychainResult(
+                    profilesStore,
+                    account: baseAccountID
+                )
+                let previousSavedKey: String?
+                switch previousSavedKeyResult {
+                case .value(let value):
+                    previousSavedKey = value
+                case .missing:
+                    previousSavedKey = nil
+                case .failure(let message):
+                    return .failure("读取 Keychain 失败：\(message)")
+                }
+                let copiedKey = hasDraftKey ? draftKey : (previousSavedKey ?? "")
+                let wroteKey = !copiedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if wroteKey {
+                    do {
+                        try profilesStore.keychain.set(copiedKey, account: copiedID)
+                    } catch {
+                        return .failure("API Key 写入 Keychain 失败：\(error.localizedDescription)")
+                    }
+                }
+                do {
+                    try profilesStore.save(copiedDocument)
+                } catch {
+                    if wroteKey {
+                        Self.restoreKeychain(profilesStore, account: copiedID, previous: nil)
+                    }
+                    return .failure(error.localizedDescription)
+                }
+                guard wroteKey else {
+                    runtimeSet(nil)
+                    return .success(key: "", missingKey: true)
+                }
+                runtimeSet(copiedKey)
+                let response = persister(materializedJSON)
+                guard response.ok else {
+                    Self.rollbackProfilesFile(profilesStore, previous: previousFile)
+                    Self.restoreKeychain(profilesStore, account: copiedID, previous: nil)
+                    runtimeSet(previousSavedKey)
+                    return .failure(response.errorMessage ?? "复制配置方案失败")
+                }
+                return .success(key: copiedKey, missingKey: false)
+            }.value
+            guard let self else { return }
+            self.isManagingProfiles = false
+            switch outcome {
+            case .success(let copiedKey, let missingKey):
+                var newConfig = currentConfig
+                copiedProfile.applying(to: &newConfig)
+                newConfig.api_key = copiedKey
+                newConfig.keychain_account = copiedID
+                self.isApplyingLoadedConfig = true
+                self.profiles = copiedProfiles
+                self.activeProfileID = copiedID
+                self.activeProfileName = copiedName
+                self.config = newConfig
+                self.isApplyingLoadedConfig = false
+                self.clearTestResult()
+                if missingKey {
+                    self.statusIsError = true
+                    self.statusMessage = "已复制为配置方案：\(copiedName)（方案缺少 API Key，请填写后保存）"
+                } else {
+                    self.statusIsError = false
+                    self.statusMessage = "已复制为配置方案：\(copiedName)"
+                }
+            case .failure(let message):
+                self.statusIsError = true
+                self.statusMessage = message
+            }
+        }
+    }
+
+    /// Deletes the active profile (keeping at least one), removes its Keychain item, switches to
+    /// an adjacent profile, and materializes `llm.toml`. Rolls back on failure.
+    public func deleteActiveProfile() {
+        guard !isBusy else { return }
+        guard Self.canDeleteProfile(profileCount: profiles.count) else {
+            statusIsError = true
+            statusMessage = Self.lastProfileDeleteHelp
+            return
+        }
+        guard let index = profiles.firstIndex(where: { $0.id == activeProfileID }) else {
+            statusIsError = true
+            statusMessage = "当前配置方案不存在"
+            return
+        }
+        clearTestResult()
+        isManagingProfiles = true
+        statusIsError = false
+        statusMessage = nil
+
+        let currentConfig = config
+        let oldProfiles = profiles
+        let deletedProfile = oldProfiles[index]
+        var remaining = oldProfiles
+        remaining.remove(at: index)
+        let remainingProfiles = remaining
+        let nextIndex = min(index, remainingProfiles.count - 1)
+        let nextProfile = remainingProfiles[nextIndex]
+        let newDocument = LLMProfilesDocument(
+            active_profile_id: nextProfile.id,
+            profiles: remainingProfiles
+        )
+        guard let materializedJSON = Self.materializedConfigJSON(
+            config: currentConfig,
+            profile: nextProfile,
+            keychainAccount: nextProfile.id
+        ) else {
+            isManagingProfiles = false
+            statusIsError = true
+            statusMessage = "无法编码 AI 配置"
+            return
+        }
+        let profilesStore = self.profilesStore
+        let persister = persistConfigImpl
+        let runtimeSet = makeRuntimeKeySetter()
+        let deleted = deletedProfile
+        let next = nextProfile
+        let nextProfiles = remainingProfiles
+        let nextDocument = newDocument
+
+        Task { [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) { () -> LLMProfileOperationOutcome in
+                let previousFile = profilesStore.loadResult()
+                if case .failure(let message) = previousFile {
+                    return .failure(message)
+                }
+                let nextKey: String?
+                switch Self.readKeychainResult(profilesStore, account: next.id) {
+                case .value(let value):
+                    nextKey = value
+                case .missing:
+                    nextKey = nil
+                case .failure(let message):
+                    return .failure("读取 Keychain 失败：\(message)")
+                }
+                let previousOldKey: String?
+                switch Self.readKeychainResult(profilesStore, account: deleted.id) {
+                case .value(let value):
+                    previousOldKey = value
+                case .missing:
+                    previousOldKey = nil
+                case .failure(let message):
+                    return .failure("读取 Keychain 失败：\(message)")
+                }
+                do {
+                    try profilesStore.keychain.delete(account: deleted.id)
+                } catch {
+                    Self.restoreKeychain(
+                        profilesStore,
+                        account: deleted.id,
+                        previous: previousOldKey
+                    )
+                    return .failure("删除 Keychain 记录失败：\(error.localizedDescription)")
+                }
+                do {
+                    try profilesStore.save(nextDocument)
+                } catch {
+                    Self.restoreKeychain(
+                        profilesStore,
+                        account: deleted.id,
+                        previous: previousOldKey
+                    )
+                    return .failure(error.localizedDescription)
+                }
+                guard let nextKey else {
+                    runtimeSet(nil)
+                    return .success(key: "", missingKey: true)
+                }
+                runtimeSet(nextKey)
+                let response = persister(materializedJSON)
+                guard response.ok else {
+                    Self.rollbackProfilesFile(profilesStore, previous: previousFile)
+                    Self.restoreKeychain(
+                        profilesStore,
+                        account: deleted.id,
+                        previous: previousOldKey
+                    )
+                    runtimeSet(previousOldKey)
+                    return .failure(response.errorMessage ?? "删除配置方案失败")
+                }
+                return .success(key: nextKey, missingKey: false)
+            }.value
+            guard let self else { return }
+            self.isManagingProfiles = false
+            switch outcome {
+            case .success(let nextKey, let missingKey):
+                var newConfig = currentConfig
+                next.applying(to: &newConfig)
+                newConfig.api_key = nextKey
+                newConfig.keychain_account = next.id
+                self.isApplyingLoadedConfig = true
+                self.profiles = nextProfiles
+                self.activeProfileID = next.id
+                self.activeProfileName = next.displayName
+                self.config = newConfig
+                self.isApplyingLoadedConfig = false
+                self.clearTestResult()
+                if missingKey {
+                    self.statusIsError = true
+                    self.statusMessage = "已删除配置方案「\(deleted.displayName)」，当前：\(next.displayName)（方案缺少 API Key，请填写后保存）"
+                } else {
+                    self.statusIsError = false
+                    self.statusMessage = "已删除配置方案「\(deleted.displayName)」，当前：\(next.displayName)"
+                }
+            case .failure(let message):
+                self.statusIsError = true
+                self.statusMessage = message
+            }
+        }
+    }
+
     /// Tests the saved `llm.toml` configuration via a tiny polish request on a background thread.
     /// Displays success + elapsed time or a Chinese error; the API key is never logged.
     public func testConnection() {
-        guard !isTesting, !isSaving, !isLoading else { return }
+        guard !isBusy else { return }
         isTesting = true
         clearTestResult()
         let generation = testResultGeneration
         testTask?.cancel()
         let tester = runConnectionTestImpl
+        let runtimeSet = makeRuntimeKeySetter()
+        let profilesStore = self.profilesStore
+        let draftKey = config.api_key
+        let activeID = activeProfileID
         testTask = Task { [weak self] in
             let startedAt = CFAbsoluteTimeGetCurrent()
             let response = await Task.detached(priority: .userInitiated) {
-                tester()
+                var effectiveKey = draftKey
+                if Self.normalizedRuntimeKey(effectiveKey) == nil,
+                   !activeID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   let stored = Self.readKeychain(profilesStore, account: activeID)
+                {
+                    effectiveKey = stored
+                }
+                runtimeSet(effectiveKey)
+                return tester()
             }.value
             let elapsedMs = UInt64(
                 max(0, ((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded())
@@ -567,20 +1152,70 @@ public final class LLMSettingsStore: ObservableObject {
         isLoading = true
         clearTestResult()
         let fetcher = fetchConfigImpl
+        let persister = persistConfigImpl
+        let profilesStore = self.profilesStore
+        let runtimeSet = makeRuntimeKeySetter()
+        let shouldPrimeRuntime = !fetchConfigWasInjected || runtimeKeySetterWasInjected
         loadTask = Task { [weak self] in
-            let result = await Task.detached(priority: .userInitiated) {
-                fetcher()
+            let result = await Task.detached(priority: .userInitiated) { () -> LLMRefreshSnapshot in
+                let tracker = LLMRuntimeKeyTracker()
+                let trackedSet: @Sendable (String?) -> Void = { key in
+                    let normalized = Self.normalizedRuntimeKey(key)
+                    runtimeSet(normalized)
+                    tracker.lastKey = normalized
+                }
+                if shouldPrimeRuntime {
+                    Self.primeRuntimeKeyBeforeFetch(
+                        store: profilesStore,
+                        setRuntimeKey: trackedSet
+                    )
+                }
+                let loaded = fetcher()
+                guard let config = loaded.config else {
+                    return LLMRefreshSnapshot(config: nil, error: loaded.error, bootstrap: nil)
+                }
+                let bootstrap = LLMProfilesBootstrapper.bootstrap(
+                    loaded: config,
+                    store: profilesStore,
+                    persist: persister,
+                    setRuntimeKey: trackedSet
+                )
+                if shouldPrimeRuntime {
+                    let desired = Self.normalizedRuntimeKey(bootstrap.config.api_key)
+                    if tracker.lastKey != desired {
+                        trackedSet(desired)
+                    }
+                }
+                return LLMRefreshSnapshot(
+                    config: bootstrap.config,
+                    error: nil,
+                    bootstrap: bootstrap
+                )
             }.value
             guard let self else { return }
             self.isLoading = false
             self.loadTask = nil
-            if let loaded = result.config {
+            if let bootstrap = result.bootstrap {
                 self.isApplyingLoadedConfig = true
-                self.config = loaded
+                self.profiles = bootstrap.profiles
+                self.activeProfileID = bootstrap.activeProfileID
+                self.activeProfileName = bootstrap.activeProfileName
+                self.config = bootstrap.config
                 self.isApplyingLoadedConfig = false
                 self.isLoaded = true
-                self.statusIsError = false
-                self.statusMessage = successMessage
+                if let warning = bootstrap.warning {
+                    self.statusIsError = true
+                    self.statusMessage = warning
+                } else if let successMessage {
+                    self.statusIsError = false
+                    self.statusMessage = successMessage
+                } else if bootstrap.migrated {
+                    self.statusIsError = false
+                    self.statusMessage = "API Key 已迁移到 macOS Keychain，并同步 llm.toml"
+                } else {
+                    self.statusIsError = false
+                    self.statusMessage = nil
+                }
             } else {
                 self.isLoaded = false
                 self.statusIsError = true
@@ -590,6 +1225,240 @@ public final class LLMSettingsStore: ObservableObject {
                 self.testConnection()
             }
         }
+    }
+
+    private func makeRuntimeKeySetter() -> RuntimeKeySetter {
+        let injected = injectedRuntimeKeySetter
+        let real = usesRealFFI
+        return { key in
+            let normalized = Self.normalizedRuntimeKey(key)
+            if let injected {
+                injected(normalized)
+            }
+            if real {
+                LLMConfigCodec.setRuntimeAPIKey(normalized)
+            }
+        }
+    }
+
+    private nonisolated static func normalizedRuntimeKey(_ key: String?) -> String? {
+        guard let key else { return nil }
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : key
+    }
+
+    private nonisolated static func primeRuntimeKeyBeforeFetch(
+        store: LLMProfilesStore,
+        setRuntimeKey: @Sendable (String?) -> Void
+    ) {
+        let key: String?
+        if case .document(let doc) = store.loadResult(),
+           let active = doc.profiles.first(where: { $0.id == doc.active_profile_id })
+               ?? doc.profiles.first
+        {
+            key = readKeychain(store, account: active.id)
+        } else {
+            // Missing/corrupt profiles file: clear any stale runtime override from an old profile.
+            key = nil
+        }
+        setRuntimeKey(key)
+    }
+
+    private func resolvedActiveProfileName(fallback: String) -> String {
+        let trimmed = activeProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        let fallbackTrimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        return fallbackTrimmed.isEmpty ? "默认配置" : fallbackTrimmed
+    }
+
+    private static func duplicateProfileNameError(
+        name: String,
+        excludingID: String?,
+        profiles: [LLMProviderProfile]
+    ) -> String? {
+        let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        for profile in profiles where profile.id != excludingID {
+            if profile.displayName == normalized {
+                return "方案名称已存在"
+            }
+        }
+        return nil
+    }
+
+    private static func nextCopyProfileName(base: String, existing: [String]) -> String {
+        let stem = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedStem = stem.isEmpty ? "默认配置" : stem
+        let names = Set(existing.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+        let first = "\(resolvedStem) 副本"
+        if !names.contains(first) { return first }
+        var index = 2
+        while names.contains("\(first) \(index)") {
+            index += 1
+        }
+        return "\(first) \(index)"
+    }
+
+    private nonisolated static func readKeychain(_ store: LLMProfilesStore, account: String) -> String? {
+        store.keychain.readResult(account: account).value
+    }
+
+    private nonisolated static func readKeychainResult(
+        _ store: LLMProfilesStore,
+        account: String
+    ) -> LLMKeychainReadResult {
+        store.keychain.readResult(account: account)
+    }
+
+    private nonisolated static func restoreKeychain(
+        _ store: LLMProfilesStore,
+        account: String,
+        previous: String?
+    ) {
+        if let previous {
+            try? store.keychain.set(previous, account: account)
+        } else {
+            try? store.keychain.delete(account: account)
+        }
+    }
+
+    private nonisolated static func rollbackProfilesFile(
+        _ store: LLMProfilesStore,
+        previous: LLMProfilesLoadResult
+    ) {
+        switch previous {
+        case .document(let document):
+            try? store.save(document)
+        case .missing:
+            try? store.delete()
+        case .failure:
+            // Unreadable/corrupt file: do not overwrite or delete during rollback.
+            break
+        }
+    }
+
+    private nonisolated static func materializedConfigJSON(
+        config: LLMConfigDTO,
+        profile: LLMProviderProfile,
+        keychainAccount: String
+    ) -> String? {
+        var materialized = config
+        profile.applying(to: &materialized)
+        materialized.api_key = ""
+        materialized.keychain_account = keychainAccount
+        return LLMConfigCodec.encodeConfig(materialized)
+    }
+
+    private func makeDraftSavePlan() -> LLMDraftSavePlanResult {
+        if let validationError = LLMConfigValidator.validationError(for: config) {
+            return .failure(validationError)
+        }
+        let currentConfig = config
+        let existingProfiles = profiles
+        let existingActiveID = activeProfileID
+        let profileName: String
+        let profileID: String
+        var updatedProfiles: [LLMProviderProfile]
+        if let index = existingProfiles.firstIndex(where: { $0.id == existingActiveID }) {
+            profileName = resolvedActiveProfileName(fallback: existingProfiles[index].name)
+            profileID = existingProfiles[index].id
+            if let error = Self.duplicateProfileNameError(
+                name: profileName,
+                excludingID: profileID,
+                profiles: existingProfiles
+            ) {
+                return .failure(error)
+            }
+            var list = existingProfiles
+            list[index] = LLMProviderProfile(id: profileID, name: profileName, config: currentConfig)
+            updatedProfiles = list
+        } else {
+            profileName = resolvedActiveProfileName(fallback: "默认配置")
+            let account = currentConfig.keychain_account
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            profileID = account.isEmpty ? UUID().uuidString : account
+            if let error = Self.duplicateProfileNameError(
+                name: profileName,
+                excludingID: profileID,
+                profiles: existingProfiles
+            ) {
+                return .failure(error)
+            }
+            let profile = LLMProviderProfile(id: profileID, name: profileName, config: currentConfig)
+            if let index = existingProfiles.firstIndex(where: { $0.id == profileID }) {
+                var list = existingProfiles
+                list[index] = profile
+                updatedProfiles = list
+            } else {
+                updatedProfiles = existingProfiles + [profile]
+            }
+        }
+        guard let profile = updatedProfiles.first(where: { $0.id == profileID }) else {
+            return .failure("无法更新配置方案")
+        }
+        let document = LLMProfilesDocument(active_profile_id: profileID, profiles: updatedProfiles)
+        guard let json = Self.materializedConfigJSON(
+            config: currentConfig,
+            profile: profile,
+            keychainAccount: profileID
+        ) else {
+            return .failure("无法编码 AI 配置")
+        }
+        return .success(
+            LLMDraftSavePlan(
+                config: currentConfig,
+                profile: profile,
+                profiles: updatedProfiles,
+                document: document,
+                materializedJSON: json
+            )
+        )
+    }
+
+    private nonisolated static func performDraftSave(
+        plan: LLMDraftSavePlan,
+        store: LLMProfilesStore,
+        persist: ConfigPersister,
+        runtimeSet: RuntimeKeySetter
+    ) -> LLMSaveProfileOutcome {
+        let previousFile = store.loadResult()
+        if case .failure(let message) = previousFile {
+            return .failure(message)
+        }
+        let previousKeyResult = readKeychainResult(store, account: plan.profile.id)
+        let previousKey: String?
+        switch previousKeyResult {
+        case .value(let value):
+            previousKey = value
+        case .missing:
+            previousKey = nil
+        case .failure(let message):
+            return .failure("读取 Keychain 失败：\(message)")
+        }
+        do {
+            try store.keychain.set(plan.config.api_key, account: plan.profile.id)
+        } catch {
+            return .failure("API Key 写入 Keychain 失败：\(error.localizedDescription)")
+        }
+        runtimeSet(plan.config.api_key)
+        do {
+            try store.save(plan.document)
+        } catch {
+            restoreKeychain(store, account: plan.profile.id, previous: previousKey)
+            runtimeSet(previousKey)
+            return .failure(error.localizedDescription)
+        }
+        let response = persist(plan.materializedJSON)
+        guard response.ok else {
+            rollbackProfilesFile(store, previous: previousFile)
+            restoreKeychain(store, account: plan.profile.id, previous: previousKey)
+            runtimeSet(previousKey)
+            return .failure(response.errorMessage ?? "保存 AI 配置失败")
+        }
+        return .success(
+            profile: plan.profile,
+            profiles: plan.profiles,
+            activeProfileID: plan.profile.id
+        )
     }
 
     private nonisolated static func fetchConfig() -> (config: LLMConfigDTO?, error: String?) {

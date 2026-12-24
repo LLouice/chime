@@ -214,6 +214,10 @@ char *chime_llm_save_config_json(
     const char *config_json,
     const char *config_path
 );
+void chime_llm_set_runtime_api_key(
+    const char *api_key,
+    const char *config_path
+);
 char *chime_llm_apply(
     const char *task,
     const char *text,

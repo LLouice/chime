@@ -2,7 +2,8 @@
 # Copy to ~/Library/Application Support/Chime/llm.toml and chmod 600.
 enabled = true
 base_url = "http://127.0.0.1:8117/v1"
-api_key = "replace-with-your-key"
+api_key = "replace-with-your-key"   # 迁移后可为空；key 存 macOS Keychain
+keychain_account = ""               # profile UUID；非空时从 Keychain 读取 api_key（service: app.tyrchen.inputmethod.Chime.llm）
 model = "group/deepseek-flash-a100"
 temperature = 0.3
 max_tokens = 512
