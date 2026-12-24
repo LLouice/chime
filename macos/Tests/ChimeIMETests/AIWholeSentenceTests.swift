@@ -1,5 +1,6 @@
 import AppKit
 import XCTest
+
 @testable import ChimeIME
 
 final class AIWholeSentenceTests: XCTestCase {
@@ -51,10 +52,10 @@ final class AIWholeSentenceTests: XCTestCase {
             )
         }
 
-        XCTAssertTrue(eligible(preedit: "ni'ha")) // 4 letters, 2 syllables
+        XCTAssertTrue(eligible(preedit: "ni'ha"))  // 4 letters, 2 syllables
         XCTAssertTrue(eligible(preedit: "你好 ni'haoma"))
-        XCTAssertFalse(eligible(preedit: "ni'h")) // 3 letters < 4
-        XCTAssertFalse(eligible(preedit: "nihaoma")) // single syllable
+        XCTAssertFalse(eligible(preedit: "ni'h"))  // 3 letters < 4
+        XCTAssertFalse(eligible(preedit: "nihaoma"))  // single syllable
         XCTAssertFalse(eligible(preedit: ""))
         XCTAssertFalse(eligible(preedit: "   "))
         XCTAssertFalse(eligible(preedit: "你好"))
@@ -411,6 +412,42 @@ final class AIWholeSentenceTests: XCTestCase {
                 panelVisible: true,
                 gatesPass: false
             )
+        )
+    }
+
+    func testCoreResponseActionReschedulesNonEmptyPreeditWhileConfigLoads() {
+        XCTAssertEqual(
+            AIWholeSentencePolicy.coreResponseAction(
+                preedit: "womne",
+                activeSessionPreedit: nil,
+                controllerMatches: true,
+                phase: .idle,
+                gatesPass: false,
+                configLoaded: false
+            ),
+            .reschedule
+        )
+        XCTAssertEqual(
+            AIWholeSentencePolicy.coreResponseAction(
+                preedit: "   ",
+                activeSessionPreedit: nil,
+                controllerMatches: true,
+                phase: .idle,
+                gatesPass: false,
+                configLoaded: false
+            ),
+            .clear
+        )
+        XCTAssertEqual(
+            AIWholeSentencePolicy.coreResponseAction(
+                preedit: "nihaoshijie",
+                activeSessionPreedit: nil,
+                controllerMatches: true,
+                phase: .idle,
+                gatesPass: false,
+                configLoaded: true
+            ),
+            .clear
         )
     }
 

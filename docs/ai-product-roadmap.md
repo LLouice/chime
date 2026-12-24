@@ -69,10 +69,10 @@ Chime 已经拥有成熟、低延迟的中文拼音输入底座（Rime/神经拼
 ### M3：稳定性与体验抛光
 
 - **M3a 阶段性（2026-12-24，已落地脱敏 AI 诊断 + 性能基线 + TextEdit/Terminal 冒烟；未完成全宿主矩阵/签名）**：
-  - `ChimeDiagnostics` 新增 AI 事件环（max 30，仅 ASCII enum/count/timing；含非允许字符整体 fallback，不外泄文本/CJK/key），`buildDiagnosticSummary` 输出 `AI Events` 与最近 8 条；AI 自动候选记录 `status/outcome/reason/candidates/elapsed_ms/letters/tokens/hint`，动作记录 `task/status/elapsed_ms/alternatives`（cached/cancelled/ok/error 均覆盖）；错误分类 `timeout/config/network/parse/empty/api/cancelled/error`；Swift 测试 182 全绿。
+  - `ChimeDiagnostics` 新增 AI 事件环（max 30，仅 ASCII enum/count/timing；含非允许字符整体 fallback，不外泄文本/CJK/key），`buildDiagnosticSummary` 输出 `AI Events` 与最近 8 条；AI 自动候选记录 `status/outcome/reason/candidates/elapsed_ms/letters/tokens/hint`，动作记录 `task/status/elapsed_ms/alternatives`（cached/cancelled/ok/error 均覆盖）；错误分类 `timeout/config/network/parse/empty/api/cancelled/error`；Swift 测试 183 全绿（含配置加载期首键 reschedule）。
   - 性能基线（release engine + 实际 support dir，243 keys 含 normal/typo）：mean 0.47ms、p50 0.28ms、p95 1.45ms、p99 2.09ms、max 4.10ms；真实 endpoint 候选请求 probe 3/3 成功（0.8–3.6s）。
-  - 真机冒烟：TextEdit `womne`/`nhiao` 选出正确 TypoCorrected 候选并出现 AI 行（`我们。`/`你好。`）；Terminal 同样显示 `你好` + AI `1/3`。已知待查：fresh launch 后首个 typo composition 偶发不显示 AI 行（重新输入或配置加载后恢复），需在 M3a 后续收口。
-  - 待办：Notes/Safari/Chrome/VS Code/微信/飞书、暗色/窄屏/大字号真机矩阵；AI 延迟/空响应率持续 benchmark 门禁；Developer ID/公证与 Keychain 历史 account 清理/回滚文档；首个 typo composition 丢失根因。
+  - 真机冒烟：TextEdit `womne`/`nhiao` 选出正确 TypoCorrected 候选并出现 AI 行（`我们。`/`你好。`）；Terminal 同样显示 `你好` + AI `1/3`。修复 fresh launch 首个 typo composition 偶发丢失 AI 行：`coreResponseAction` 在 `configLoaded=false` 且 preedit 非空时返回 `.reschedule`（而非 `.clear`），让 `schedule` 进入既有 configRetry 窗口；新增单测（Swift 183）。
+  - 待办：Notes/Safari/Chrome/VS Code/微信/飞书、暗色/窄屏/大字号真机矩阵；AI 延迟/空响应率持续 benchmark 门禁；Developer ID/公证与 Keychain 历史 account 清理/回滚文档。
 
 - 真机全场景回归（Terminal、Notes、Safari/Chrome、VS Code、微信、飞书、邮件）；输入法切换/安全输入/多屏/暗色/大字号。
 - 性能基线与回归门禁：按键延迟、内存、AI 首 token、取消延迟、失败回退。

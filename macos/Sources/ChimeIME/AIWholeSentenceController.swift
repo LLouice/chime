@@ -175,10 +175,16 @@ enum AIWholeSentencePolicy {
         phase: AIWholeSentenceTracker.Phase,
         gatesPass: Bool,
         pinyinComplete: Bool = true,
-        activeSessionComplete: Bool = true
+        activeSessionComplete: Bool = true,
+        configLoaded: Bool = true
     ) -> AIWholeSentenceCoreResponseAction {
         let trimmed = preedit.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, gatesPass, pinyinComplete, activeSessionComplete else {
+        guard !trimmed.isEmpty else { return .clear }
+        // Before LLMSettingsStore finishes loading, `isEligible` necessarily returns false.
+        // Reschedule instead of clearing so `schedule` can still arm its config retry window
+        // (otherwise the first composition after launch/Keychain migration loses AI forever).
+        if !configLoaded { return .reschedule }
+        guard gatesPass, pinyinComplete, activeSessionComplete else {
             return .clear
         }
         let effectiveRaw = rawPreedit.isEmpty ? preedit : rawPreedit
@@ -726,7 +732,8 @@ public final class AIWholeSentenceController {
             activeSessionComplete: AIWholeSentencePolicy.coreCompleteness(
                 aiInput: activeSession?.aiInput,
                 pinyinComplete: activeSession?.pinyinComplete ?? true
-            )
+            ),
+            configLoaded: LLMSettingsStore.shared.isLoaded
         )
         switch action {
         case .keep:
@@ -1085,8 +1092,9 @@ public final class AIWholeSentenceController {
             fields["reason"] = ChimeDiagnostics.classifyFailureReason(event.text)
         }
         ChimeDiagnostics.shared.recordAIEvent(kind: "auto", fields: fields)
+        let reasonTag = fields["reason"] ?? "-"
         aiWholeLog.info(
-            "AI auto status=\(statusTag, privacy: .public) outcome=\(outcomeTag, privacy: .public) candidates=\(candidateCount, privacy: .public) elapsed_ms=\(elapsedMs, privacy: .public)"
+            "AI auto status=\(statusTag, privacy: .public) outcome=\(outcomeTag, privacy: .public) reason=\(reasonTag, privacy: .public) candidates=\(candidateCount, privacy: .public) elapsed_ms=\(elapsedMs, privacy: .public)"
         )
         switch outcome {
         case .ignored:

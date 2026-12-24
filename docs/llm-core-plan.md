@@ -214,10 +214,11 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 
 - 脱敏 AI 诊断：`ChimeDiagnostics` 新增 `recentAIEvents`（max 30）/`recordAIEvent(kind:fields:)`/`recentAIEventLines()`，字段只允许 `[A-Za-z0-9._:-]`，任何非允许字符（空格/CJK/标点）整体回退 `-`，截断 48；`buildDiagnosticSummary` 输出 `AI Events` 与最近 8 条；Settings 复制诊断/反馈自动包含。
 - 事件埋点：`AIWholeSentenceController` 新增 `os.Logger` category `ai-auto` 与脱敏事件（start_failed/final/cancelled，含 status/outcome/reason/candidates/elapsed_ms/letters/tokens/hint；不记文本/pinyin/key；取消在 `clear()`/generation bump 前记录）；`LLMRewriteController` 记录 action 的 cached/ok/error/cancelled（task/status/elapsed_ms/alternatives/reason）；`ChimeDiagnostics.classifyFailureReason` 将错误映射为 timeout/config/network/parse/empty/api/cancelled/error。
-- 测试：`DiagnosticsTests` 覆盖非允许字符回退、截断、30 条环、最近 8 条 summary、错误分类；Swift 全量 **182 tests / 0 failures**。
+- 测试：`DiagnosticsTests` 覆盖非允许字符回退、截断、30 条环、最近 8 条 summary、错误分类；Swift 全量 **183 tests / 0 failures**（新增 coreResponseAction 配置加载期 reschedule 单测）。
 - 性能基线（release `ChimeEngine::with_data_dir` 实际 support dir；normal+typo 共 243 次按键）：**mean 0.47ms / p50 0.28ms / p95 1.45ms / p99 2.09ms / max 4.10ms**；进程自动测量的 peak memory footprint 约 503 MB、max RSS 843 MB（mmap/资源加载口径，仅记录基线，暂不作硬门禁）。真实 endpoint 候选 probe 3/3 成功（0.8–3.6s）。
 - 真机冒烟（TextEdit + Terminal，AX 实测）：`womne`/`nhiao` 选出正确 TypoCorrected 候选，AI 行显示 `我们。`/`你好。`；Terminal 同样显示 `你好` + AI `1/3`。
-- 已知未收口：fresh launch 后首个 typo composition 偶发不出现 AI 行（再次输入/配置加载后恢复，待排查是否首轮 LLMSettings/Keychain/模型空响应）；Notes/Safari/Chrome/VS Code/微信/飞书与暗色/窄屏/大字号矩阵未跑；Developer ID/公证与历史 Keychain account 清理未做。
+- 首键 AI 丢失修复：`AIWholeSentencePolicy.coreResponseAction` 新增 `configLoaded` 参数；配置尚未加载时对非空 preedit 返回 `.reschedule` 而非 `.clear`，从而进入 `schedule` 的 configRetry（`ensureLoaded` + 6s 重试），不再吞掉 fresh launch/Keychain migration 后首个组合；新增 policy 单测。
+- 已知未收口：Notes/Safari/Chrome/VS Code/微信/飞书与暗色/窄屏/大字号矩阵未跑；Developer ID/公证与历史 Keychain account 清理未做。
 - 待确认/后续清理：本轮 fresh migration 继续新增历史 account（当前 active 以 `llm.toml` 为准；历史 E2314DA9/052F2769/DC918119/07A48470/40FCD323/8D8E2666/906929FF/33E77D76/B1B477D7 等），解锁 Keychain 后用 `security delete-generic-password -s app.tyrchen.inputmethod.Chime.llm -a <旧 account>` 清理，勿删当前。
 
 ## 后续待办
