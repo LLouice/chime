@@ -73,3 +73,5 @@ Keep voice post-processing and model training cleanly separated into three layer
 - Combined version format: `<upstream-version>-our.<internal-semver>`; internal semver starts at `0.1` and increments `0.2`, `0.3`, ... for each custom build. Use `our`, not `ai`, because future custom features may not be AI-only.
 - Maintain root `CHANGELOG.md` for every custom release: record upstream base, custom features/fixes, verification, and known issues.
 - Keep upstream README/site/cask/releases-manifest release data on the upstream version unless publishing a separate fork release; sync Cargo/Info.plist/iOS version files and `Cargo.lock`.
+- Branch layout: `our/main` is the self-developed main line (tracks `origin/our/main` on the fork); local `main` is the clean upstream mirror tracking `upstream/main`. Keep upstream updates and custom work separated; never commit custom work directly on `main`.
+- Use ephemeral `ovnfs` worktrees based on `our/main` for features, upstream merges, and experiments; land commits back to `our/main` and remove finished worktrees with `ovnfs rm`.
