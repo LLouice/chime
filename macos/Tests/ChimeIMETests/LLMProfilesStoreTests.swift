@@ -318,7 +318,7 @@ final class LLMProfilesStoreTests: XCTestCase {
     }
 
     @MainActor
-    func testSelectProfileAppliesStoredKeyWithoutKeychain() async throws {
+    func testSelectProfileAppliesStoredKeyWithoutRuntimeLookup() async throws {
         let ctx = makeLLMTestProfilesContext()
         defer { ctx.cleanup() }
         let a = profile(id: "a", name: "A", key: "sk-a")

@@ -99,8 +99,7 @@ final class LLMTaskModelTests: XCTestCase {
                 "action_hotkey": "option_space",
                 "auto_pinyin": false,
                 "auto_pinyin_delay_ms": 450,
-                "auto_pinyin_min_chars": 8,
-                "keychain_account": "profile-abc"
+                "auto_pinyin_min_chars": 8
               }
             }
             """

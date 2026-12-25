@@ -209,8 +209,8 @@ public enum LLMConfigCodec {
     }
 
     /// Installs or clears the process-local runtime API key override used by the Rust FFI
-    /// (avoids spawning `/usr/bin/security` for config_json / apply / save). Passing nil or an
-    /// empty/whitespace-only key clears the override. The key is copied by the FFI and never logged.
+    /// for config_json / apply / save. Passing nil or an empty/whitespace-only key clears the
+    /// override. The key is copied by the FFI and never logged.
     public static func setRuntimeAPIKey(_ key: String?, configPath: String? = nil) {
         let normalizedKey: String?
         if let key, !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

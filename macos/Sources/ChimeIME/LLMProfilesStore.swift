@@ -6,7 +6,7 @@ import Foundation
 /// Connection fields + API key for one provider profile. Global behavior fields (enabled /
 /// hotkey / auto-pinyin) stay on `LLMConfigDTO` and are shared across profiles.
 /// API keys are stored in `llm_profiles.json` (0600) and materialized inline into `llm.toml`
-/// (0600); no macOS Keychain is used.
+/// (0600).
 public struct LLMProviderProfile: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var name: String
@@ -315,7 +315,7 @@ public struct LLMProfilesBootstrapOutcome: Sendable, Equatable {
 
 public enum LLMProfilesBootstrapper {
     /// Loads profiles and syncs the active profile's connection fields + inline API key into
-    /// `llm.toml`. Plaintext only: no Keychain lookup or SecItem access is performed.
+    /// `llm.toml`. Plaintext files only.
     public static func bootstrap(
         loaded: LLMConfigDTO,
         store: LLMProfilesStore,
@@ -395,7 +395,7 @@ public enum LLMProfilesBootstrapper {
         }
 
         // First run / missing or corrupt profiles file: create a profile from llm.toml. The
-        // inline api_key stays in both files (0600); no Keychain migration is needed.
+        // inline api_key stays in both files (0600).
         let accountID = UUID().uuidString
         let profile = LLMProviderProfile(
             id: accountID,

@@ -754,7 +754,7 @@ struct ChimeSettingsView: View {
                     SecureField("sk-…", text: $llmSettings.config.api_key)
                         .textFieldStyle(.roundedBorder)
                         .disabled(llmSettings.isBusy)
-                        .help("明文保存在 llm.toml 与 llm_profiles.json（均为 0600，不使用 macOS Keychain）")
+                        .help("明文保存在 llm.toml 与 llm_profiles.json（均为 0600）")
                 }
 
                 LabeledContent("Temperature") {
@@ -844,7 +844,7 @@ struct ChimeSettingsView: View {
                 }
 
                 Text(
-                    "API Key 明文保存在 llm.toml（当前方案，权限 0600）与 llm_profiles.json（各配置方案，权限 0600），不再使用 macOS Keychain。配置方案位于 ~/Library/Application Support/Chime/llm_profiles.json。不修改 Chime 原生 config.toml。「保存并测试连接」会先校验并保存当前草稿（含方案与 API Key），保存成功后自动发送一条短润色请求测试连接；编辑、保存或重新载入会清空上次测试结果；「重新载入」会从配置方案文件与 llm.toml 同步当前方案并回写一致的 llm.toml。"
+                    "API Key 明文保存在 llm.toml（当前方案，权限 0600）与 llm_profiles.json（各配置方案，权限 0600）。配置方案位于 ~/Library/Application Support/Chime/llm_profiles.json。不修改 Chime 原生 config.toml。「保存并测试连接」会先校验并保存当前草稿（含方案与 API Key），保存成功后自动发送一条短润色请求测试连接；编辑、保存或重新载入会清空上次测试结果；「重新载入」会从配置方案文件与 llm.toml 同步当前方案并回写一致的 llm.toml。"
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)

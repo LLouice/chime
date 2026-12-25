@@ -63,7 +63,7 @@ Chime 已经拥有成熟、低延迟的中文拼音输入底座（Rime/神经拼
 - **润色风格菜单**：仅改错字语法 / 口语去水精简 / 职场专业 / 委婉高情商 / 换语言；设置中可选默认风格。
 - **解释模式**：只读浮层，速览 / 生词 / 潜台词分层；支持选中内容、当前句、剪贴板；多语言输出。
 - **增量转换与个人记忆**：末尾续写只转换新增片段；记住人名/专有词/永不转换英文词；按应用偏好。
-- **Keychain 与多 provider profile（M2c 已完成代码/headless + 真机迁移/AI 冒烟；设置 UI 多方案手测待补）**：API key 移入 macOS Keychain（service `app.tyrchen.inputmethod.Chime.llm`，account=profile UUID；`kSecAttrAccessibleAfterFirstUnlock`）；`llm.toml` 只存 active 非敏感配置+`keychain_account`（api_key 空），`llm_profiles.json` 0600 存多方案（不含 key）；设置页 Picker 切换/复制/删除确认/改名，切换自动保存有效草稿并 materialize `llm.toml`，缺 Key 方案可切换后补填保存；旧明文 key 首次无感迁移，失败保留明文回退并提示，损坏 profiles 自动备份；App 内 FFI 通过 runtime API key override 工作，不 spawn `/usr/bin/security`（避免授权弹窗），CLI 保留 keychain fallback + 2s timeout；Rust 24/FFI 22/Swift 151 tests 全绿；真实迁移 + runtime key polish（543ms）与 CLI Keychain fallback 冒烟通过。
+- **多 provider profile 与明文 API Key（M2c 已完成代码/headless + 真机迁移/AI 冒烟；设置 UI 多方案手测待补）**：`llm.toml`（0600）保存 active 方案配置与 inline `api_key`，`llm_profiles.json`（0600）存多方案与各自 `api_key`；设置页 Picker 切换/复制/删除确认/改名，切换自动保存有效草稿并 materialize `llm.toml`，缺 Key 方案可切换后补填保存；旧 profiles 自动采纳 inline key，损坏 profiles 自动备份；App 内 FFI 通过 runtime API key override 工作；Rust 24/FFI 22/Swift 151 tests 全绿；真实迁移 + runtime key polish（543ms）与 CLI 冒烟通过。
 - **识别能力**：语音 LLM 润色/翻译、可选 OCR 识图，与 Chime 现有语音/本地模型编排；本地快路径 + 远程强能力路由。
 
 ### M3：稳定性与体验抛光
@@ -73,7 +73,7 @@ Chime 已经拥有成熟、低延迟的中文拼音输入底座（Rime/神经拼
   - 性能基线（release engine + 实际 support dir，243 keys 含 normal/typo）：mean 0.47ms、p50 0.28ms、p95 1.45ms、p99 2.09ms、max 4.10ms；真实 endpoint 候选请求 probe 3/3 成功（0.8–3.6s）。
   - 真机冒烟：TextEdit `womne`/`nhiao` 选出正确 TypoCorrected 候选并出现 AI 行（`我们。`/`你好。`）；Terminal 同样显示 `你好` + AI `1/3`；Safari 本地 contenteditable 页面 `womne` 显示 `1. 我们` + AI `1/3 我们走吧。`。修复 fresh launch 首个 typo composition 偶发丢失 AI 行：`coreResponseAction` 在 `configLoaded=false` 且 preedit 非空时返回 `.reschedule`（而非 `.clear`），让 `schedule` 进入既有 configRetry 窗口；新增单测（Swift 183）。
   - 回滚/恢复：已验证工作构建 SHA-256 `c222d4e4…` 与当前迁移态配置已备份到 `~/Library/Application Support/Chime/backups/Chime-M3a-20261224.app`、`config-m3a-20261224.toml`、`llm-m3a-migrated-20261224.toml`、`llm_profiles-m3a-migrated-20261224.json`；恢复时停 Chime → 替换 `~/Library/Input Methods/Chime.app` → 恢复 config/llm 文件 → 重启 → TIS 选择 Chime 验证 `nihao` 候选与 `womne` AI。
-  - 待办：Notes/Chrome/VS Code/微信/飞书、暗色/窄屏/大字号真机矩阵；AI 延迟/空响应率持续 benchmark 门禁；Developer ID/公证 blocked（`security find-identity -v -p codesigning` 0 valid identities）；Keychain 历史 account 清理。VS Code 首次启动被 Release Notes/WeChat 抢焦点未完成；Chrome 避免干扰用户会话未测。
+  - 待办：Notes/Chrome/VS Code/微信/飞书、暗色/窄屏/大字号真机矩阵；AI 延迟/空响应率持续 benchmark 门禁；Developer ID/公证 blocked（当前无可用 Developer ID 签名身份）。VS Code 首次启动被 Release Notes/WeChat 抢焦点未完成；Chrome 避免干扰用户会话未测。
 - **本地训练/Prompt 优化数据记录（2026-12-24）**：启用 `record_training_samples`；`typing_samples` 记录 raw pinyin→final surface（含 AI 自动接受，新增 `chime_record_ai_pinyin_commit`），`input_timeline` 记录 `ai_auto` 与 `ai_<task>` 动作对（original→final）；仅本机 SQLite，不含 API key，可在 Settings 关闭/删除 `user_store.db`。
 - **AI 短词补充召回（M3b 首批，2026-12-24）**：tokens≤3 自动走 `✨ AI 召回` 而不是整句预测（mixed 按完整 `input.tokens` 计数，避免撇号切换模式）；新增 recall prompt（短词/短语、`uan/uang` 等近音、示例 `fan'chuang` 可召 `帆船`、避免复读本地 hints）与 `chime_llm_convert_pinyin_recall_stream`（最多 5 条，过滤本地重复后保留 3 条）；Swift 过滤使用与 parser 一致的去空白/标点/小写去重键、保留 `✨ AI 整句` 给 >3 tokens；真实 endpoint `fan'chuang` 3/3 返回 `帆船` 首位；Swift 187 / llm 28 / ffi-llm 27 tests。
 

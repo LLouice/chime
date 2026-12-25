@@ -32,24 +32,21 @@ APP_LITE_BUNDLE := $(DIST_DIR)/lite/Chime.app
 CARGO_TARGET_DIR := $(shell cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
 JIEBA_DICT := $(shell ls -1 $(HOME)/.cargo/registry/src/*/jieba-rs-*/src/data/dict.txt 2>/dev/null | tail -n 1)
 LSREGISTER := /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
-APP_SIGN_IDENTITY ?= $(shell security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
-INSTALLER_SIGN_IDENTITY ?= $(shell security find-identity -v -p basic 2>/dev/null | sed -n 's/.*"\(Developer ID Installer: .*\)"/\1/p' | head -1)
+APP_SIGN_IDENTITY ?=
+INSTALLER_SIGN_IDENTITY ?=
 MACOS_PROVISION_PROFILE ?= $(HOME)/Library/Developer/Xcode/UserData/Provisioning Profiles/Chime-macOS-DeveloperID.provisionprofile
-ASC_KEYCHAIN_SERVICE ?= chime-asc-key
-NOTARY_PROFILE ?=
+ASC_KEY_ID ?=
+ASC_ISSUER_ID ?=
+ASC_KEY_DIR ?= $(HOME)/.config/chime/asc
+ASC_KEY_PATH ?= $(ASC_KEY_DIR)/AuthKey_$(ASC_KEY_ID).p8
+ASC_ENV = ASC_KEY_ID="$(ASC_KEY_ID)" ASC_ISSUER_ID="$(ASC_ISSUER_ID)" ASC_KEY_PATH="$(ASC_KEY_PATH)"
 
 define run-notarytool
 @set -eu; \
-if [ -n "$(NOTARY_PROFILE)" ]; then \
-	xcrun notarytool submit "$(1)" --keychain-profile "$(NOTARY_PROFILE)" --wait; \
-else \
-	item=$$(security find-generic-password -s "$(ASC_KEYCHAIN_SERVICE)" 2>/dev/null) || { echo "Missing notary credentials: set NOTARY_PROFILE or ASC_KEYCHAIN_SERVICE"; exit 1; }; \
-	key_id=$$(printf '%s\n' "$$item" | sed -n 's/.*"acct"<blob>="\(.*\)"/\1/p'); \
-	issuer=$$(printf '%s\n' "$$item" | sed -n 's/.*"icmt"<blob>="\(.*\)"/\1/p'); \
-	dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; umask 077; \
-	security find-generic-password -s "$(ASC_KEYCHAIN_SERVICE)" -w | base64 -D > "$$dir/AuthKey_$$key_id.p8"; \
-	xcrun notarytool submit "$(1)" --key "$$dir/AuthKey_$$key_id.p8" --key-id "$$key_id" --issuer "$$issuer" --wait; \
-fi
+test -n "$(ASC_KEY_ID)" || { echo "Missing App Store Connect key ID: set ASC_KEY_ID"; exit 1; }; \
+test -n "$(ASC_ISSUER_ID)" || { echo "Missing App Store Connect issuer ID: set ASC_ISSUER_ID"; exit 1; }; \
+test -f "$(ASC_KEY_PATH)" || { echo "Missing App Store Connect private key: $(ASC_KEY_PATH)"; exit 1; }; \
+xcrun notarytool submit "$(1)" --key "$(ASC_KEY_PATH)" --key-id "$(ASC_KEY_ID)" --issuer "$(ASC_ISSUER_ID)" --wait
 endef
 
 .PHONY: build test lint fmt check-fast gate gate-fast release-gate replay-gate freeze-golden-voice verify-manifest swift-test build-models build-classics-corpus build-core-dict build-icons build-voice-pack eval bench bench-dev bench-test bench-dev-10k bench-test-10k bench-personal train-personal-lora swift-build macos-bundle macos-lite-bundle build-base-model-archive build-public-packs release-artifacts release-notarize install-macos ios-rust-ime ios-rust-voice ios-stage-dict ios-gen ios-build-sim ios-build-device paper paper-arxiv homebrew-cask clean
@@ -199,7 +196,7 @@ macos-bundle: build-core-dict build-icons swift-build
 	@! otool -L "$(APP_BUNDLE)/Contents/MacOS/Chime" | grep -q "libswift_stdio" || { echo "FATAL: Chime still links macOS 26+/15.4+ only libswift_stdio.dylib"; exit 1; }
 	@if [ -n "$(APP_SIGN_IDENTITY)" ]; then \
 		ENTS="macos/Resources/Chime.entitlements"; \
-		if [ -f "$(MACOS_PROVISION_PROFILE)" ] && security cms -D -i "$(MACOS_PROVISION_PROFILE)" 2>/dev/null | grep -q "iCloud.app.tyrchen.chime"; then \
+		if [ -f "$(MACOS_PROVISION_PROFILE)" ] && openssl cms -verify -noverify -inform DER -in "$(MACOS_PROVISION_PROFILE)" 2>/dev/null | grep -q "iCloud.app.tyrchen.chime"; then \
 			cp "$(MACOS_PROVISION_PROFILE)" "$(APP_BUNDLE)/Contents/embedded.provisionprofile"; \
 			ENTS="macos/Resources/Chime.icloud.entitlements"; \
 			echo "Embedding macOS Developer ID provisioning profile (iCloud.app.tyrchen.chime enabled)"; \
@@ -332,8 +329,8 @@ release-artifacts: macos-lite-bundle build-base-model-archive build-public-packs
 	@ls -lh "$(RELEASE_DIR)"
 
 release-notarize: macos-lite-bundle build-base-model-archive build-public-packs
-	@test -n "$(APP_SIGN_IDENTITY)" || { echo "Missing Developer ID Application identity in keychain"; exit 1; }
-	@test -n "$(INSTALLER_SIGN_IDENTITY)" || { echo "Missing Developer ID Installer identity in keychain"; exit 1; }
+	@test -n "$(APP_SIGN_IDENTITY)" || { echo "Missing APP_SIGN_IDENTITY (Developer ID Application identity)"; exit 1; }
+	@test -n "$(INSTALLER_SIGN_IDENTITY)" || { echo "Missing INSTALLER_SIGN_IDENTITY (Developer ID Installer identity)"; exit 1; }
 	@mkdir -p "$(RELEASE_DIR)"
 	@echo "1/5 Submitting Full Chime.app to Apple Notary Service..."
 	@rm -f "$(DIST_DIR)/Chime-notarize-app.zip"
@@ -430,25 +427,27 @@ IOS_EXPORT_DIR := $(IOS_BUILD_DIR)/testflight
 IOS_BUILD_NUMBER ?= $(shell date -u +%Y%m%d%H%M)
 
 define with-asc-key
-@set -eu; item=$$(security find-generic-password -s "$(ASC_KEYCHAIN_SERVICE)" 2>/dev/null) || { echo "Missing App Store Connect key in login keychain ($(ASC_KEYCHAIN_SERVICE))"; exit 1; }; \
-key_id=$$(echo "$$item" | sed -n 's/.*"acct"<blob>="\(.*\)"/\1/p'); \
-issuer=$$(echo "$$item" | sed -n 's/.*"icmt"<blob>="\(.*\)"/\1/p'); \
-dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; umask 077; \
-security find-generic-password -s "$(ASC_KEYCHAIN_SERVICE)" -w | base64 -D > "$$dir/AuthKey_$$key_id.p8"; \
-$(1)
+@set -eu; \
+test -n "$(ASC_KEY_ID)" || { echo "Missing App Store Connect key ID: set ASC_KEY_ID"; exit 1; }; \
+test -n "$(ASC_ISSUER_ID)" || { echo "Missing App Store Connect issuer ID: set ASC_ISSUER_ID"; exit 1; }; \
+test -f "$(ASC_KEY_PATH)" || { echo "Missing App Store Connect private key: $(ASC_KEY_PATH)"; exit 1; }; \
+dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+cp "$(ASC_KEY_PATH)" "$$dir/AuthKey_$(ASC_KEY_ID).p8"; \
+chmod 600 "$$dir/AuthKey_$(ASC_KEY_ID).p8"; \
+API_PRIVATE_KEYS_DIR="$$dir" $(1)
 endef
 
 macos-profile:
-	@ASC_KEYCHAIN_SERVICE="$(ASC_KEYCHAIN_SERVICE)" python3 -I ios/Scripts/asc_ios.py macos-profile
+	@$(ASC_ENV) python3 -I ios/Scripts/asc_ios.py macos-profile
 
 macos-profile-refresh:
-	@ASC_KEYCHAIN_SERVICE="$(ASC_KEYCHAIN_SERVICE)" python3 -I ios/Scripts/asc_ios.py macos-profile --refresh
+	@$(ASC_ENV) python3 -I ios/Scripts/asc_ios.py macos-profile --refresh
 
 ios-profiles:
-	@ASC_KEYCHAIN_SERVICE="$(ASC_KEYCHAIN_SERVICE)" python3 -I ios/Scripts/asc_ios.py profiles
+	@$(ASC_ENV) python3 -I ios/Scripts/asc_ios.py profiles
 
 ios-profiles-refresh:
-	@ASC_KEYCHAIN_SERVICE="$(ASC_KEYCHAIN_SERVICE)" python3 -I ios/Scripts/asc_ios.py profiles --refresh
+	@$(ASC_ENV) python3 -I ios/Scripts/asc_ios.py profiles --refresh
 
 ios-archive: ios-gen ios-profiles
 	@rm -rf "$(IOS_ARCHIVE)"
@@ -465,12 +464,12 @@ ios-export-ipa: ios-archive
 		-exportPath "$(IOS_EXPORT_DIR)"
 
 ios-testflight: ios-export-ipa
-	$(call with-asc-key,API_PRIVATE_KEYS_DIR="$$dir" xcrun altool --upload-app \
-		-f "$(IOS_EXPORT_DIR)/Chime.ipa" -t ios --apiKey "$$key_id" --apiIssuer "$$issuer")
+	$(call with-asc-key,xcrun altool --upload-app \
+		-f "$(IOS_EXPORT_DIR)/Chime.ipa" -t ios --apiKey "$(ASC_KEY_ID)" --apiIssuer "$(ASC_ISSUER_ID)")
 	@echo "Uploaded Chime iOS build $(IOS_BUILD_NUMBER) to TestFlight!"
 
 ios-builds:
-	@ASC_KEYCHAIN_SERVICE="$(ASC_KEYCHAIN_SERVICE)" python3 -I ios/Scripts/asc_ios.py builds
+	@$(ASC_ENV) python3 -I ios/Scripts/asc_ios.py builds
 
 ios-install: ios-gen
 	@test -n "$(IOS_DEVICE)" || { echo "Set IOS_DEVICE=<UDID> (run 'xcrun devicectl list devices')"; exit 1; }

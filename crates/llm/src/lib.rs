@@ -306,7 +306,7 @@ impl LlmConfig {
     }
 
     /// Loads and validates an explicit config path. The API key comes from the inline
-    /// `api_key` field in `llm.toml` (0600); no Keychain/security lookup is performed.
+    /// `api_key` field in `llm.toml` (0600).
     ///
     /// # Errors
     ///

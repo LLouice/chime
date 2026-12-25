@@ -211,7 +211,7 @@ enum AIWholeSentencePolicy {
         guard !trimmed.isEmpty else { return .clear }
         // Before LLMSettingsStore finishes loading, `isEligible` necessarily returns false.
         // Reschedule instead of clearing so `schedule` can still arm its config retry window
-        // (otherwise the first composition after launch/Keychain migration loses AI forever).
+        // (otherwise the first composition after launch loses AI forever).
         if !configLoaded { return .reschedule }
         guard gatesPass, pinyinComplete, activeSessionComplete else {
             return .clear

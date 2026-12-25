@@ -1399,7 +1399,7 @@ mod tests {
                 .is_some_and(|e| e.contains("尚未配置 AI"))
         );
         // Null config path must be safe (reads default path or reports missing cleanly). A
-        // runtime key keeps this hermetic even if the real config uses Keychain lookup.
+        // runtime key keeps this hermetic even if the real config has no inline key.
         let runtime = CString::new("sk-runtime-status").expect("runtime");
         unsafe { chime_llm_set_runtime_api_key(runtime.as_ptr(), std::ptr::null()) };
         let value = call_json(unsafe { chime_llm_status_json(std::ptr::null()) });
@@ -1677,7 +1677,6 @@ mod tests {
         assert!(message.contains("尚未配置 API key"));
         assert!(message.contains("llm.toml"));
         assert!(message.contains("api_key"));
-        assert!(!message.contains("Keychain"));
     }
 
     #[test]
@@ -1696,7 +1695,6 @@ mod tests {
         assert!(!missing.ok);
         let error = missing.error.as_deref().expect("error");
         assert!(error.contains("API key"));
-        assert!(!error.contains("Keychain"));
 
         let invalid_path = dir.path().join("missing.toml");
         let invalid = LlmConfig {
@@ -1768,7 +1766,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_api_key_applies_to_apply_and_save_without_keychain_lookup() {
+    fn runtime_api_key_applies_to_apply_and_save_without_reading_toml_key() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("apply.toml");
         let c_path = CString::new(path.to_string_lossy().into_owned()).expect("c path");

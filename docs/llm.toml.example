@@ -2,7 +2,7 @@
 # Copy to ~/Library/Application Support/Chime/llm.toml and chmod 600.
 enabled = true
 base_url = "http://127.0.0.1:8117/v1"
-api_key = "replace-with-your-key"   # 明文保存在 llm.toml（0600），不使用 macOS Keychain
+api_key = "replace-with-your-key"   # 明文保存在 llm.toml（0600）
 model = "group/deepseek-flash-a100"
 temperature = 0.3
 max_tokens = 512

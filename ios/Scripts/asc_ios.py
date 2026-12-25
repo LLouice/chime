@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """App Store Connect helper for Chime iOS (profiles, builds, testers).
 
-Uses the App Store Connect API key stored in macOS login keychain under ASC_KEYCHAIN_SERVICE
-(default `app.iostream.axon.asc-key`). Stdlib + `openssl` only.
+Uses the App Store Connect API key from `ASC_KEY_PATH` (default
+`~/.config/chime/asc/AuthKey_<ASC_KEY_ID>.p8`), with `ASC_KEY_ID` and `ASC_ISSUER_ID`.
+Stdlib + `openssl` only.
 """
 
 from __future__ import annotations
@@ -18,7 +19,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-KEYCHAIN_SERVICE = os.environ.get("ASC_KEYCHAIN_SERVICE", "app.iostream.axon.asc-key")
+ASC_KEY_DIR = os.path.expanduser(os.environ.get("ASC_KEY_DIR", "~/.config/chime/asc"))
+ASC_KEY_ID = os.environ.get("ASC_KEY_ID", "").strip()
+ASC_ISSUER_ID = os.environ.get("ASC_ISSUER_ID", "").strip()
 BUNDLE_ID = os.environ.get("IOS_BUNDLE_ID", "app.tyrchen.chime")
 MACOS_BUNDLE_ID = os.environ.get("MACOS_BUNDLE_ID", "app.tyrchen.inputmethod.Chime")
 ICLOUD_CONTAINER = os.environ.get("CHIME_ICLOUD_CONTAINER", "iCloud.app.tyrchen.chime")
@@ -37,27 +40,23 @@ def b64url(data: bytes) -> bytes:
 
 
 def load_key() -> tuple[str, str, bytes]:
-    item = subprocess.run(
-        ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE],
-        capture_output=True,
-        text=True,
+    """Load App Store Connect key ID, issuer ID, and PEM private key from files/env."""
+    key_id = ASC_KEY_ID
+    issuer = ASC_ISSUER_ID
+    key_path = os.path.expanduser(
+        os.environ.get("ASC_KEY_PATH", os.path.join(ASC_KEY_DIR, f"AuthKey_{key_id}.p8"))
     )
-    if item.returncode != 0:
-        sys.exit(f"No App Store Connect key under {KEYCHAIN_SERVICE} in login keychain.")
-
-    def attr(name: str) -> str:
-        for line in item.stdout.splitlines():
-            if f'"{name}"<blob>=' in line:
-                return line.split("=", 1)[1].strip().strip('"')
-        sys.exit(f"Keychain item missing {name}")
-
-    secret = subprocess.run(
-        ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-    return attr("acct"), attr("icmt"), base64.b64decode(secret)
+    if not key_id:
+        sys.exit("Set ASC_KEY_ID for the App Store Connect API key.")
+    if not issuer:
+        sys.exit("Set ASC_ISSUER_ID for the App Store Connect API key.")
+    if not os.path.isfile(key_path):
+        sys.exit(f"App Store Connect private key not found: {key_path} (set ASC_KEY_PATH).")
+    with open(key_path, "rb") as f:
+        pem = f.read()
+    if b"PRIVATE KEY" not in pem:
+        sys.exit(f"App Store Connect private key is not a PEM .p8 file: {key_path}")
+    return key_id, issuer, pem
 
 
 def raw_signature(der: bytes) -> bytes:
@@ -183,7 +182,12 @@ def ensure_profiles(force_refresh: bool = False) -> None:
             )["data"]
         )
         content = base64.b64decode(profile["attributes"]["profileContent"])
-        decoded = subprocess.run(["security", "cms", "-D"], input=content, capture_output=True, check=True).stdout
+        decoded = subprocess.run(
+            ["openssl", "cms", "-verify", "-noverify", "-inform", "DER"],
+            input=content,
+            capture_output=True,
+            check=True,
+        ).stdout
         uuid = plistlib.loads(decoded)["UUID"]
         for folder in folders:
             with open(os.path.join(folder, f"{uuid}.mobileprovision"), "wb") as f:
@@ -272,7 +276,12 @@ def ensure_macos_profile(force_refresh: bool = False) -> None:
         )["data"]
     )
     content = base64.b64decode(profile["attributes"]["profileContent"])
-    decoded = subprocess.run(["security", "cms", "-D"], input=content, capture_output=True, check=True).stdout
+    decoded = subprocess.run(
+        ["openssl", "cms", "-verify", "-noverify", "-inform", "DER"],
+        input=content,
+        capture_output=True,
+        check=True,
+    ).stdout
     pl = plistlib.loads(decoded)
     uuid = pl["UUID"]
     ents = pl.get("Entitlements", {})
