@@ -54,11 +54,15 @@ final class ReleaseContractTests: XCTestCase {
         cfg.page_size = 7
         cfg.network_proxy = "http://127.0.0.1:7890"
         cfg.date_time_shortcuts = false
+        cfg.reset_to_chinese_on_activate = true
         cfg.single_letter_shortcuts = true
         cfg.voice.allow_clipboard_fallback = true
         cfg.voice.auto_unload_idle = true
         cfg.voice.idle_unload_minutes = 15
         cfg.voice.trigger_mode = "hybrid"
+        cfg.show_menu_bar_en_badge = false
+        cfg.menu_bar_en_icon = "custom"
+        cfg.menu_bar_en_custom_text = "EN"
         cfg.normalize_variants = false
         let encodedCfg = try JSONEncoder().encode(cfg)
         let encodedStr = try XCTUnwrap(String(data: encodedCfg, encoding: .utf8))
@@ -80,11 +84,15 @@ final class ReleaseContractTests: XCTestCase {
         XCTAssertEqual(cfg2.page_size, 7)
         XCTAssertEqual(cfg2.network_proxy, "http://127.0.0.1:7890")
         XCTAssertFalse(cfg2.date_time_shortcuts)
+        XCTAssertTrue(cfg2.reset_to_chinese_on_activate)
         XCTAssertTrue(cfg2.single_letter_shortcuts)
         XCTAssertTrue(cfg2.voice.allow_clipboard_fallback)
         XCTAssertTrue(cfg2.voice.auto_unload_idle)
         XCTAssertEqual(cfg2.voice.idle_unload_minutes, 15)
         XCTAssertEqual(cfg2.voice.trigger_mode, "hybrid")
+        XCTAssertFalse(cfg2.show_menu_bar_en_badge)
+        XCTAssertEqual(cfg2.menu_bar_en_icon, "custom")
+        XCTAssertEqual(cfg2.menu_bar_en_custom_text, "EN")
         XCTAssertFalse(cfg2.normalize_variants)
 
         // 3. Engine status JSON decodes cleanly into ChimeStatusDTO

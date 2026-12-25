@@ -91,6 +91,21 @@ pub enum EnglishToggleKey {
     None,
 }
 
+/// Visual style for the macOS menu bar English-mode indicator badge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuBarEnglishIcon {
+    /// Classic monospace `"En"` text indicator.
+    EnText,
+    /// Monochrome 16x16pt rounded-box `"英"` template icon matching `[中]`.
+    #[default]
+    BoxedYing,
+    /// Monochrome 16x16pt rounded-box `"A"` template icon.
+    BoxedA,
+    /// Custom 1–2 character label (`menu_bar_en_custom_text`) inside the rounded box.
+    Custom,
+}
+
 /// Action performed when pressing `Shift` while actively composing Pinyin preedit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -199,6 +214,10 @@ pub struct ChimeConfig {
     /// Preedit behavior when tapping `Shift` during active Pinyin input.
     #[serde(default)]
     pub shift_commit_mode: ShiftCommitMode,
+    /// Automatically restore Chinese mode whenever switching back to Chime from another macOS
+    /// input source (e.g. ABC / system IME; GitHub #117).
+    #[serde(default)]
+    pub reset_to_chinese_on_activate: bool,
     /// Treat words starting with an uppercase letter (`Hello`, `Mac`) as direct English input.
     #[serde(default = "default_true")]
     pub uppercase_triggers_english: bool,
@@ -209,6 +228,16 @@ pub struct ChimeConfig {
     /// Show a brief floating `[中]` / `[英]` HUD badge near the cursor when switching mode.
     #[serde(default = "default_true")]
     pub show_status_toast: bool,
+    /// Show a status badge in the macOS menu bar when inline English mode is active.
+    #[serde(default = "default_true")]
+    pub show_menu_bar_en_badge: bool,
+    /// Visual style of the menu bar English-mode badge (`boxed_ying`, `en_text`, `boxed_a`,
+    /// `custom`).
+    #[serde(default)]
+    pub menu_bar_en_icon: MenuBarEnglishIcon,
+    /// User-defined 1–2 character label when `menu_bar_en_icon == MenuBarEnglishIcon::Custom`.
+    #[serde(default = "default_menu_bar_en_custom_text")]
+    pub menu_bar_en_custom_text: String,
     /// Enable `-` / `=` candidate page turning.
     #[serde(default = "default_true")]
     pub minus_equal_paging: bool,
@@ -318,6 +347,31 @@ const fn default_true() -> bool {
     true
 }
 
+fn default_menu_bar_en_custom_text() -> String {
+    "英".to_string()
+}
+
+/// Sanitizes a user-defined menu bar English badge glyph: strips control characters,
+/// whitespace/newlines, zero-width/format characters, and Unicode `BiDi` overrides, returning at
+/// most 2 visible characters.
+fn sanitize_menu_bar_custom_text(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .take(2)
+        .collect()
+}
+
 const fn default_anti_jitter_ms() -> u64 {
     60
 }
@@ -359,9 +413,13 @@ impl Default for ChimeConfig {
             chinese_punctuation: true,
             english_toggle_key: EnglishToggleKey::BothShift,
             shift_commit_mode: ShiftCommitMode::CommitAndToggle,
+            reset_to_chinese_on_activate: false,
             uppercase_triggers_english: true,
             english_auto_correct: true,
             show_status_toast: true,
+            show_menu_bar_en_badge: true,
+            menu_bar_en_icon: MenuBarEnglishIcon::BoxedYing,
+            menu_bar_en_custom_text: default_menu_bar_en_custom_text(),
             minus_equal_paging: true,
             bracket_paging: false,
             comma_period_paging: false,
@@ -415,6 +473,8 @@ impl ChimeConfig {
         clean.voice.trigger_mode = normalize_voice_trigger_mode(&clean.voice.trigger_mode);
         clean.voice.output_style = normalize_voice_output_style(&clean.voice.output_style);
         clean.voice.custom_fillers = clean.voice.custom_fillers.trim().to_string();
+        clean.menu_bar_en_custom_text =
+            sanitize_menu_bar_custom_text(&clean.menu_bar_en_custom_text);
         clean
     }
 
@@ -714,6 +774,46 @@ candidate_panel_radius = 15.0
         assert_eq!(reloaded, cfg);
         assert_eq!(reloaded.candidate_material, CandidateMaterial::Glass);
         assert!((reloaded.candidate_panel_radius - 13.0).abs() < f64::EPSILON);
+        Ok(())
+    }
+
+    #[test]
+    fn test_menu_bar_english_badge_config_defaults_and_normalization() -> Result<(), ConfigError> {
+        let legacy = ChimeConfig::from_toml_str("")?;
+        assert!(legacy.show_menu_bar_en_badge);
+        assert_eq!(legacy.menu_bar_en_icon, MenuBarEnglishIcon::BoxedYing);
+        assert_eq!(legacy.menu_bar_en_custom_text, "英");
+
+        let custom = ChimeConfig::from_toml_str(
+            r#"
+show_menu_bar_en_badge = false
+menu_bar_en_icon = "custom"
+menu_bar_en_custom_text = "  ENX  "
+"#,
+        )?;
+        assert!(!custom.show_menu_bar_en_badge);
+        assert_eq!(custom.menu_bar_en_icon, MenuBarEnglishIcon::Custom);
+        assert_eq!(custom.menu_bar_en_custom_text, "EN");
+
+        let hostile = ChimeConfig::from_toml_str(
+            "menu_bar_en_icon = \"custom\"\nmenu_bar_en_custom_text = \
+             \"\u{202E}\u{200B}A\\n\\u0000B\u{FEFF}C\"\n",
+        )?;
+        assert_eq!(hostile.menu_bar_en_custom_text, "AB");
+
+        for (raw, expected) in [
+            ("en_text", MenuBarEnglishIcon::EnText),
+            ("boxed_ying", MenuBarEnglishIcon::BoxedYing),
+            ("boxed_a", MenuBarEnglishIcon::BoxedA),
+            ("custom", MenuBarEnglishIcon::Custom),
+        ] {
+            let parsed = ChimeConfig::from_toml_str(&format!("menu_bar_en_icon = \"{raw}\"\n"))?;
+            assert_eq!(parsed.menu_bar_en_icon, expected);
+            let json = serde_json::to_string(&parsed).expect("serialize menu bar icon");
+            assert!(json.contains(&format!("\"menu_bar_en_icon\":\"{raw}\"")));
+            let back: ChimeConfig = serde_json::from_str(&json).expect("deserialize menu bar icon");
+            assert_eq!(back.menu_bar_en_icon, expected);
+        }
         Ok(())
     }
 }
