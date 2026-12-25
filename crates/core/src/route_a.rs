@@ -8,7 +8,7 @@ use std::{
 
 use chime_decoder::{Candidate, MatchKind};
 use chime_neural::{AsyncRerankHandle, RerankJob, RouteADecodeRequest, ScoringMode};
-use chime_phonetics::{ShuangpinScheme, shuangpin::shuangpin_initial_mask};
+use chime_phonetics::{ShuangpinScheme, shuangpin::shuangpin_initial_mask_with_fuzzy};
 
 use crate::{ChimeEngine, RouteADispatch, TimingBudgetConfig, has_incomplete_syllable_tail};
 
@@ -273,7 +273,12 @@ impl ChimeEngine {
         let mut min_neural_score = f32::INFINITY;
         // An omitted final (including inside the sentence) is not a spelling correction.
         let abbreviated = self.config.scheme != ShuangpinScheme::Full
-            && shuangpin_initial_mask(self.config.scheme, lower_raw.as_bytes()).contains(&true);
+            && shuangpin_initial_mask_with_fuzzy(
+                self.config.scheme,
+                lower_raw.as_bytes(),
+                &self.config.fuzzy,
+            )
+            .contains(&true);
         let merge_cfg = self.tuning.merge;
         let fusion_cfg = self.tuning.fusion;
         let has_left_ctx = !effective_left.trim().is_empty();
@@ -301,6 +306,13 @@ impl ChimeEngine {
                     (c.score - stage1_top_score).clamp(-12.0, 0.0),
                 )
             })
+            .collect();
+        // Preserve Stage-1 provenance for overlapping candidates. Route A's neural beam only
+        // reports an `is_exact` bit, which loses `MatchKind::Fuzzy` (e.g. Xiaohe `fl` -> `黄`) and
+        // would otherwise relabel direct Shuangpin fuzzy pairs as Abbreviation/TypoCorrected.
+        let stage1_kind_map: HashMap<&str, MatchKind> = stage1_full
+            .iter()
+            .map(|c| (c.text.as_str(), c.kind))
             .collect();
 
         for nc in ncands {
@@ -362,17 +374,21 @@ impl ChimeEngine {
                 nc.score + habit_bonus + short_lex_bonus
             };
             min_neural_score = min_neural_score.min(final_score);
-            merged_full.push(Candidate {
-                text: nc.text,
-                score: final_score,
-                consumed_bytes: raw_clone.len(),
-                kind: if nc.is_exact {
+            let kind = stage1_kind_map
+                .get(nc.text.as_str())
+                .copied()
+                .unwrap_or(if nc.is_exact {
                     MatchKind::Exact
                 } else if abbreviated {
                     MatchKind::Abbreviation
                 } else {
                     MatchKind::TypoCorrected
-                },
+                });
+            merged_full.push(Candidate {
+                text: nc.text,
+                score: final_score,
+                consumed_bytes: raw_clone.len(),
+                kind,
             });
         }
         merged_full.sort_by(|a, b| b.score.total_cmp(&a.score));

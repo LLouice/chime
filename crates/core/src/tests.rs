@@ -2325,3 +2325,76 @@ fn test_ai_training_commit_records_typing_sample_and_action_timeline() {
             && event.diff_new == "改写"
     }));
 }
+
+#[cfg(feature = "neural-mlx")]
+#[test]
+fn route_a_merge_preserves_shuangpin_fuzzy_kind_and_pair_priority() {
+    use chime_decoder::{Candidate, MatchKind};
+    use chime_neural::NeuralBeamCandidate;
+
+    let mut cfg = ChimeConfig::default();
+    cfg.scheme = ShuangpinScheme::Xiaohe;
+    cfg.fuzzy = chime_phonetics::FuzzyConfig::classic();
+    let engine = ChimeEngine::new(cfg);
+    let stage1 = vec![
+        Candidate {
+            text: "分类".into(),
+            score: -5.0,
+            kind: MatchKind::Abbreviation,
+            consumed_bytes: 2,
+        },
+        Candidate {
+            text: "黄".into(),
+            score: -6.48,
+            kind: MatchKind::Fuzzy,
+            consumed_bytes: 2,
+        },
+    ];
+    let ncands = vec![
+        NeuralBeamCandidate {
+            text: "分类".into(),
+            score: -4.0,
+            lm_log_prob: -4.0,
+            channel_cost: 0.0,
+            consumed_bytes: 2,
+            is_exact: false,
+        },
+        NeuralBeamCandidate {
+            text: "黄".into(),
+            score: -5.0,
+            lm_log_prob: -5.0,
+            channel_cost: 0.0,
+            consumed_bytes: 2,
+            is_exact: false,
+        },
+    ];
+    let mut merged = engine.merge_route_a_candidates(
+        "com.apple.TextEdit",
+        "",
+        "fl",
+        1_710_000_000,
+        &stage1,
+        ncands,
+    );
+    let huang = merged
+        .iter()
+        .find(|c| c.text == "黄")
+        .expect("黄 candidate");
+    assert_eq!(
+        huang.kind,
+        MatchKind::Fuzzy,
+        "Route-A merge must preserve direct fuzzy pair provenance"
+    );
+    chime_decoder::prioritize_shuangpin_pair_candidates(
+        &mut merged,
+        "fl",
+        ShuangpinScheme::Xiaohe,
+        &chime_phonetics::FuzzyConfig::classic(),
+    );
+    assert_eq!(
+        merged.first().map(|c| c.text.as_str()),
+        Some("黄"),
+        "direct fuzzy pair candidate must lead after merge: {:?}",
+        merged.iter().map(|c| (&c.text, c.kind)).collect::<Vec<_>>()
+    );
+}
