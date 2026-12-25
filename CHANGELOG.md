@@ -1,0 +1,38 @@
+# Changelog
+
+本文件记录 Chime 自研分支的变更；上游变更见官方 README/Releases。版本遵循 SemVer 组合规则：`<官方基础版本>-our.<自研内部版本>`，自研内部版本从 `0.1` 开始递增（`0.2`、`0.3`……）。
+
+## [0.44.0-our.0.1] - 2026-12-25
+
+基于上游 `v0.44.0`（提交 `46dee90`、`073c48b`、`a338590`）的自研首版组合构建。
+
+### Added
+
+- AI 自动整句与短词召回（`✨ AI 整句` / `✨ AI 召回`，流式请求、取消、重试、多候选切换、Tab/点击采用）。
+- 一键 AI 动作胶囊（Option+Return）：拼音转换、润色、翻译、摘要、改写；支持选区、内联 diff、备选循环与 Esc 关闭。
+- 自研 AI 输入元数据：双拼还原全拼、智能模糊/简拼/混合/声母证据、`womne`/`nhiao` 等倒序与键对颠倒纠错。
+- macOS Keychain API key 存储与多 provider profile；本地训练样本记录（`typing_samples` + `input_timeline`，可由设置关闭）。
+- 脱敏 AI 诊断与性能基线记录。
+
+### Changed
+
+- 版本号改为官方基础版本 + 自研内部 SemVer：`0.44.0-our.0.1`；`CFBundleVersion` 为 `8301`（官方 0.44.0 的 83 × 100 + 内部 0.1）。
+- 合并上游 v0.44.0 代码修复：双拼模糊音前置展开（#115）、日期/时间快捷候选稳定与全双拼支持（#116）、切回 Chime 自动恢复中文开关（#117）、Caps Lock 无权限切换与菜单栏英文徽章（#118）。
+- 保留官方 README、站点、Homebrew cask 与 `site/releases-manifest.json` 的上游 0.44.0 发布数据；自研版本以本文件及 `docs/llm-core-plan.md` 为准。
+
+### Fixed
+
+- 双拼模糊对（如 `fl`→`huang`、`sl`→`shuang`、`db`→`ding`、`lf`→`leng`）与自研倒序/召回逻辑共存。
+- Swift 配置 DTO 与 Rust 配置字段在合并后保持一致；旧 `config.toml` 缺失新字段时使用默认值。
+
+### Verification
+
+- Rust：`chime-core` 63、`chime-decoder` 26、`chime-phonetics` 12、`chime-llm` 28、`chime-ffi` 30 tests 通过；`fmt`、目标 crate `clippy` 通过。
+- Swift：190 tests 全通过（含版本 lockstep 与 ReleaseContract 测试）。
+- Release：`make swift-build` 通过，组装 `dist/Chime.app` 并安装到 `~/Library/Input Methods/Chime.app`，ad-hoc `codesign --verify --deep --strict` 通过。
+
+### Known Issues
+
+- 新 ad-hoc CDHash 首次访问旧 Keychain item 时可能弹出 SecurityAgent（需输入 login keychain 密码）；需要点 **Always Allow** 后完成真实 API endpoint 冒烟。
+- Caps Lock/菜单栏英文徽章、双拼 fuzzy/日期候选及 M2e/AI 召回的真机 UI 交互仍待补测。
+- 当前构建为 ad-hoc 签名；Developer ID/公证尚未配置。

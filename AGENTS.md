@@ -66,4 +66,10 @@ Keep voice post-processing and model training cleanly separated into three layer
   cargo test --workspace --lib
   ```
 - Never add `Co-Authored-By:` trailers or any AI tool attribution to commit messages, PR descriptions, or release notes.
-- Never commit untracked local scratch scripts (e.g., `tools/modal_v16_opt2.py`, `tools/prep_v16_opt2_local.py`).
+- Never commit untracked local scratch scripts (e.g. `tools/modal_v16_opt2.py`, `tools/prep_v16_opt2_local.py`).
+
+## Self-Developed Fork Versioning & Changelog
+
+- Combined version format: `<upstream-version>-our.<internal-semver>`; internal semver starts at `0.1` and increments `0.2`, `0.3`, ... for each custom build. Use `our`, not `ai`, because future custom features may not be AI-only.
+- Maintain root `CHANGELOG.md` for every custom release: record upstream base, custom features/fixes, verification, and known issues.
+- Keep upstream README/site/cask/releases-manifest release data on the upstream version unless publishing a separate fork release; sync Cargo/Info.plist/iOS version files and `Cargo.lock`.
