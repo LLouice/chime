@@ -267,6 +267,15 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - Caps Lock / 菜单栏英文徽章（#118）：临时设 `english_toggle_key="caps_lock"`（已恢复 `both_shift`）；通过 IOHID 置硬件 Caps 状态并发送 `flagsChanged` 模拟物理按键：Chime 清除硬件 Caps（hw off）、切到 inline English（输入 `abc` 直出、无候选面板），System Events 读到菜单栏 status item tooltip `Chime 当前处于英文输入模式（按 Caps Lock 或点击切回中文）`；再次触发后恢复中文，`nihao` → 候选 `你好`，status item 消失。
 - 仍未完成：物理键盘 Caps Lock 按键本身（本轮用 IOHID+flagsChanged 模拟）；其余列出的真机项已补测。
 
+## 0.44.0-our.0.2 双拼排序与免弹窗热修（2026-12-25，observed；已安装）
+
+- 版本：`0.44.0-our.0.2`，`CFBundleVersion=8302`；代码提交包含 `0284b2f`、`ca32c0e`、`9f3ad86`、`16ed990`、`7bd6e0e`、`d78441a`、`f90bf30`；已安装并 ad-hoc 签名校验通过。
+- 双拼模糊排序：新增 `prioritize_shuangpin_pair_candidates`，在 decoder finalize、sync rerank、async Stage-2、Route-A/tier2 merge 和最终 `build_snapshot` 前统一保证两键完整双拼对的 `Exact/Fuzzy`（含低分 tail Fuzzy）优先于缩写/单字母/CodeSwitch/换键候选；Route-A merge 保留 Stage-1 `Fuzzy` 来源并使用 fuzzy-aware 缩写判定，排除 `-24` 穷举 Exact 尾部以保留 M2e 换键行为。
+- 真机验证（xiaohe + classic fuzzy，测试后已恢复用户 `full` 配置）：`fl` → `黄/还/换/分类/fl/法律/FL/Fl/法兰`（黄 #1）；`db` → `顶/丁/钉/订/盯/定/...`（定可见）；此前 `fl` 被 `分类/fl/法律/.../黄#7` 压后的现象消失。
+- Caps Lock / Karabiner：当前用户 Karabiner 配置将物理 Caps Lock 映射为 RightCmd+RightOpt；Chime `english_toggle_key="caps_lock"` 依赖 keyCode 0x39 的 `flagsChanged`，物理键不会触发；如需使用 Caps Lock 切中英，需调整 Karabiner 映射或在 Chime 使用其他切换键。用户配置当前为 `both_shift`。
+- 免 Keychain 弹窗：Login Keychain 锁定/ACL 及每次 ad-hoc 新 CDHash 会导致 Chime 访问 `app.tyrchen.inputmethod.Chime.llm` 弹 SecurityAgent。已将本机 `llm.toml` 切为 0600 inline key（备份 `backups/llm-pre-inline-20261225.toml`），并修改 Swift `LLMProfilesBootstrapper`/`primeRuntimeKeyBeforeFetch`：inline key 与 active profile 匹配时跳过 Keychain 读取与写回；Rust `LlmConfig` 亦优先 inline。重启与输入验证无 SecurityAgent。注意：若之后在 Settings 保存方案，可能重新写入 Keychain/materialize 空 key。
+- 验证：Rust core 64 / decoder 27 / ffi 30 / llm 28 / phonetics 12；Swift 191（含新增 inline-key 与 lockstep 测试）；用户 `config.toml` 已恢复为 `scheme="full"`、`english_toggle_key="both_shift"`、`single_letter_shortcuts=false`，SHA-256 与用户测试前备份一致。
+
 ## 后续待办
 
 - 已安装 `0.44.0-our.0.1`（官方 0.44.0 基础 + 自研内部 SemVer 0.1）；待用户批准新 CDHash 的 Keychain 权限并补做 Caps Lock/菜单栏徽章/双拼 fuzzy/日期候选/M2e/AI 真机验证；恢复备份见上节；后续自研版本按 `0.2` 递增并同步更新根目录 `CHANGELOG.md`。

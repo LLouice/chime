@@ -6,7 +6,7 @@
 
 ### Fixed
 
-- 双拼（Xiaohe/Ziranma/Microsoft）两键完整音节的 `Exact`/`Fuzzy` 候选在最终排序及 Stage-2 异步神经/个性化重排后保持优先，避免全量词典下被全拼缩写、单字母快捷、代码切换或换键候选压后（如 `fl`→黄、`sl`→双、`db`→定、`lf`→人/能）；保持 Full Pinyin、无效双拼对及 M2e 换键候选行为不变（仅排除 `-24` 级穷举尾部 Unicode 单字）。
+- 双拼（Xiaohe/Ziranma/Microsoft）两键完整音节的 `Exact`/`Fuzzy` 候选在最终排序、Route-A/tier2 合并及最终 snapshot 生成前保持优先，并在 Route-A 合并时保留 Stage-1 的 `Fuzzy`/`Exact` 来源、使用 fuzzy-aware 缩写判定；避免全量词典/神经重排下被全拼缩写、单字母快捷、代码切换或换键候选压后（实测 `fl`→黄 #1、`db`→定可见）；保持 Full Pinyin、无效双拼对及 M2e 换键候选行为不变（仅排除 `-24` 级穷举尾部 Unicode 单字）。
 - API Key 内联模式优先：`llm.toml` 的 `api_key` 非空且 `keychain_account` 匹配 active profile 时，Swift bootstrap 与 priming 不再访问 Keychain，Rust `LlmConfig` 同样直接使用 inline key；避免 login keychain 锁定或 ad-hoc 签名更新时反复弹出 SecurityAgent。当前本机已切为 0600 `llm.toml` 明文回退（备份 `backups/llm-pre-inline-20261225.toml`）。
 
 ### Changed
