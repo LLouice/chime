@@ -2092,6 +2092,12 @@ impl ChimeEngine {
                 self.counters.inc_route_a_delivered();
             }
             self.sessions[pos].all_candidates = final_cands;
+            chime_decoder::prioritize_shuangpin_pair_candidates(
+                &mut self.sessions[pos].all_candidates,
+                &raw_clone,
+                self.config.scheme,
+                &self.config.fuzzy,
+            );
             self.normalize_and_dedup_candidates(pos);
             self.apply_emoji_suggestions(pos);
             if ra.session_id == session_id {
