@@ -3903,7 +3903,19 @@ impl ChimeEngine {
         });
     }
 
-    fn build_snapshot(&self, idx: usize, handled: bool, committed_text: String) -> EngineResponse {
+    fn build_snapshot(
+        &mut self,
+        idx: usize,
+        handled: bool,
+        committed_text: String,
+    ) -> EngineResponse {
+        let raw_buffer = self.sessions[idx].raw_buffer.clone();
+        chime_decoder::prioritize_shuangpin_pair_candidates(
+            &mut self.sessions[idx].all_candidates,
+            &raw_buffer,
+            self.config.scheme,
+            &self.config.fuzzy,
+        );
         let sess = &self.sessions[idx];
         let page_size = self.effective_page_size(idx);
         let total = sess.all_candidates.len();
