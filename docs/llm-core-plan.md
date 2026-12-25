@@ -240,8 +240,18 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - 隐私与范围：仅本机 SQLite；不写 API key；包含输入/上屏文本/上下文/前台 app bundle ID；关闭开关即停止追加；可备份/删除 `user_store.db`。`typing_samples` 可供 `chime bench --replay` 与 `corpus-export`/LoRA 导出管线使用；AI 反馈可用 SQL 或后续导出工具分析。
 - 验证：`test_ai_training_commit_records_typing_sample_and_action_timeline`（core）覆盖样本/timeline；Swift 187 tests 通过；最终构建待真机确认 AI 接受落库。
 
+## 上游 v0.44.0 代码修复合并（2026-12-25，observed；仅源码合并，未重装）
+
+- 上游 `v0.44.0` 含 3 个提交；本轮合并 `46dee90`（#118 Caps Lock 无冲突切换 + 菜单栏英文徽章）与 `073c48b`（#115 双拼模糊前置展开、#116 日期快捷候选稳定、#117 切回自动中文开关），有意排除 release commit `a338590`（版本号/README/cask/manifest 留到自研版本发布时再处理；现有 `Cargo.toml` 仍为 0.43.1）。
+- 冲突解决：唯一冲突在 `macos/Sources/ChimeIME/ChimeBridge.swift`（新配置 DTO 字段、全局/本地事件监听重构、Caps Lock 分支）；保留自研 `ChimeResponse` 扩展、AI 配置字段与训练记录/诊断调用，同时接入上游新字段与 Caps Lock 逻辑。其余 Rust/Swift 文件自动合并。
+- 语义核对：decoder 自动合并后同时保留上游 `expand_shuangpin_pair_with_fuzzy`/`shuangpin_initial_mask_with_fuzzy` 与自研 M2e pair-swap/rescue/phrase candidate 逻辑；core 两处 `datetime::strip_date_time_candidates` 已合入；`crates/phonetics/src/shuangpin.rs` 无自研冲突。
+- 验证（observed）：`cargo +nightly fmt --all -- --check`、`cargo clippy -p chime-phonetics -p chime-decoder -p chime-core -p chime-llm -p chime-ffi --lib -- -D warnings` 通过；`cargo test -p chime-phonetics -p chime-decoder -p chime-core -p chime-llm -p chime-ffi --lib` 分别为 phonetics 12 / decoder 26 / core 63 / llm 28 / ffi 30，全通过；Swift `swift test` 190 tests 全通过。
+- 验证注意：Swift 测试前需在 checkout 重新 `cargo build -p chime-ffi` 更新 `target/debug/libchime_ffi.a`，否则会链接旧 FFI 导致新增配置字段测试失败；从原 clone 复制的 `macos/.build` 可能含绝对 ModuleCache 路径，必要时清理后重跑。
+- 未做/后续：当前已安装的 `~/Library/Input Methods/Chime.app`（v0.43.1 自研构建）未替换；需另行重建 release、备份当前 app/Keychain 后真机验证 Caps Lock、菜单栏徽章、双拼 fuzzy（如 `fl`/`db`/`sl`/`lf`）、M2e 倒序与 AI 召回，再决定是否合入 `a338590` release 元数据。
+
 ## 后续待办
 
+- 上游 v0.44.0 代码（#115/#116/#117/#118）已合并到源码；待决定是否合入 `a338590` release 元数据、重建 release 并真机验证/安装（当前安装仍是 0.43.1 自研构建）。
 - 真机已补测 M1a/M1b/M2a/M2b1/M2d 主交互（Option+Return 胶囊/流式预览/备选循环/Enter 替换/Cmd+Z/Esc；`nihaoshijie` 自动整句 Tab；`nhsj` 多候选 `1/3→3/3` 切换/Tab/撤销；模糊 `zongguo`、混拼 `nihaosj`、混代码 `nihaochrome`、小鹤 `vsgo`）；仍待补测：M2a diff 颜色视觉、设置页多方案 Picker/复制/删除确认/名称编辑/损坏恢复、跨宿主（Chrome/Notes/Terminal）与暗色/窄屏视觉。
 - M2 补真实认证宿主回归与性能优化。
 - M2 引入润色风格/解释模式、个人记忆、增量转换与更多识别能力；语音/多宿主深度打磨。
