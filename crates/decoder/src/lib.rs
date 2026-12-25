@@ -3251,10 +3251,18 @@ pub fn prioritize_shuangpin_pair_candidates(
         return;
     }
     let is_pair_candidate = |c: &Candidate| {
-        c.consumed_bytes == raw_input.len()
-            && c.score > -20.0
-            && c.text.chars().count() == 1
-            && matches!(c.kind, MatchKind::Exact | MatchKind::Fuzzy)
+        if c.consumed_bytes != raw_input.len() || c.text.chars().count() != 1 {
+            return false;
+        }
+        match c.kind {
+            // Route-A/fallback tails can push a genuine fuzzy pair far below -20; fuzzy
+            // provenance is authoritative and must still be promoted.
+            MatchKind::Fuzzy => true,
+            // Exhaustive Unicode single-char tails start at -24 and must not displace M2e
+            // pair-swap recoveries when no lexicon-backed pair exists.
+            MatchKind::Exact => c.score > -20.0,
+            _ => false,
+        }
     };
     if !cands.iter().any(is_pair_candidate) {
         return;
@@ -4363,7 +4371,8 @@ mod tests {
         let original = vec![
             mk("了", 10.0, MatchKind::Abbreviation, 1),
             mk("分类", 9.0, MatchKind::Abbreviation, 2),
-            mk("黄", -6.0, MatchKind::Fuzzy, 2),
+            // Simulate a Route-A tail score below -20; Fuzzy provenance must still win.
+            mk("黄", -22.0, MatchKind::Fuzzy, 2),
             mk("皇", -7.0, MatchKind::Exact, 2),
             mk("DB", 5.0, MatchKind::CodeSwitch, 2),
             mk("白", 4.0, MatchKind::TypoCorrected, 2),
