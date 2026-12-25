@@ -247,20 +247,20 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - 语义核对：decoder 自动合并后同时保留上游 `expand_shuangpin_pair_with_fuzzy`/`shuangpin_initial_mask_with_fuzzy` 与自研 M2e pair-swap/rescue/phrase candidate 逻辑；core 两处 `datetime::strip_date_time_candidates` 已合入；`crates/phonetics/src/shuangpin.rs` 无自研冲突。
 - 验证（observed）：`cargo +nightly fmt --all -- --check`、`cargo clippy -p chime-phonetics -p chime-decoder -p chime-core -p chime-llm -p chime-ffi --lib -- -D warnings` 通过；`cargo test -p chime-phonetics -p chime-decoder -p chime-core -p chime-llm -p chime-ffi --lib` 分别为 phonetics 12 / decoder 26 / core 63 / llm 28 / ffi 30，全通过；Swift `swift test` 190 tests 全通过。
 - 验证注意：Swift 测试前需在 checkout 重新 `cargo build -p chime-ffi` 更新 `target/debug/libchime_ffi.a`，否则会链接旧 FFI 导致新增配置字段测试失败；从原 clone 复制的 `macos/.build` 可能含绝对 ModuleCache 路径，必要时清理后重跑。
-- 未做/后续：后续已重建 release 并安装 `0.44.0-ai.1`，见下一节；Caps Lock/菜单栏徽章真机交互、双拼 fuzzy 真机、M2e 倒序与 AI 召回真机仍待补测。
+- 未做/后续：后续已重建 release 并安装；早期内部标签 `ai.1`/`ai.0.1` 经用户要求统一改为 `our.0.1`，当前构建见下一节；Caps Lock/菜单栏徽章真机交互、双拼 fuzzy 真机、M2e 倒序与 AI 召回真机仍待补测。
 
-## v0.44.0-ai.1 版本与本地构建（2026-12-25，observed；已安装，真机 UI 冒烟待补）
+## 自研版本与本地构建（2026-12-25，observed；当前 0.44.0-our.0.1，真机 UI 冒烟待补）
 
-- 版本号规则：**官方基础版本 + 自研内部版本**，格式为 `<upstream>-ai.<internal>`；本构建为 **`0.44.0-ai.1`**（官方 0.44.0 + 自研 AI 内部版本 1），后续自研迭代递增 `ai.2` 等。`CFBundleVersion` 设为 `8301`（官方 0.44.0 的 83 × 100 + 内部 01），保持 macOS 构建号单调递增。
-- 元数据：cherry-pick 官方 release commit `a338590`（commit `3d52f09`），再以 `c5f487c` 更新 `Cargo.toml` workspace/10 个 chime-* 依赖（含 `chime-llm`）、`Cargo.lock`、`macos/Resources/Info.plist` 和 `ios/project.yml` 为 `0.44.0-ai.1`；官方 README/站点/cask/`site/releases-manifest.json` 保留官方 0.44.0 上游发布数据。官方内置更新器比较版本时按 `-` 截断，`0.44.0-ai.1` 与官方 0.44.0 视为同一基础版本，不会被同版本官方包误判为更新。
-- 验证（observed）：`cargo metadata` 各 workspace crate 显示 `0.44.0-ai.1`；`cargo test -p chime-core -p chime-ffi --lib` 63 + 30 通过；Swift tests **190** 全通过（含 `testReleaseManifestAndBundleVersionsStayInLockstep`）；`cargo +nightly fmt --all -- --check`、目标 crate clippy 与 release `make swift-build` 通过。release 二进制内嵌 `0.44.0-ai.1+c5f487c`，SHA-256 `9963bb5f76d93caf604a7e0781f6c34d23fb55543a39f642697e279a2db148de`。
-- 打包与安装：用当前 v0.43.1 自研 app 的资源 + 新 release 二进制 + 新 `Info.plist` 组装 `dist/Chime.app`，ad-hoc codesign `--verify --deep --strict` 通过；手工 staging 安装至 `~/Library/Input Methods/Chime.app`，确认 `CFBundleShortVersionString=0.44.0-ai.1`、`CFBundleVersion=8301`，进程启动（安装检查时 PID 44527）。
-- 备份（保留）：`~/Library/Application Support/Chime/backups/Chime-v0.43.1-custom-20261225.app`（旧二进制 SHA-256 `29bafad0…`）、`config-pre-v0.44.0-ai.1-20261225.toml`、`llm-pre-v0.44.0-ai.1-20261225.toml`、`llm_profiles-pre-v0.44.0-ai.1-20261225.json`（后两者 0600）。安装前后 `config.toml`/`llm.toml`/`llm_profiles.json` SHA-256 一致，未改用户配置。
-- 已知真机现象/未覆盖：新 ad-hoc CDHash 使旧 Keychain item 访问弹出 SecurityAgent（要求 login keychain 密码），本次未输入密码（未读取/打印 key）；后续需用户点击 **Always Allow** 并输入登录密码，或在 Settings 确认 Keychain 状态后补测真实 endpoint AI。应用已启动且当前 TIS 输入源为 Chime；TextEdit 真机 UI 自动化因用户占用/UserIntervened 未完成，Caps Lock 切换、菜单栏英文徽章、双拼 fuzzy 实机、日期候选和 M2e/AI 召回真机仍待补测。
+- 版本号规则：**官方基础版本 + 自研内部 SemVer**，格式为 `<upstream>-our.<internal-semver>`；自研内部版本从 **`0.1`** 开始递增（`0.2`、`0.3`……）。当前为 **`0.44.0-our.0.1`**（官方 0.44.0 + 自研内部 0.1）；前缀统一用 `our` 以覆盖后续非 AI 自研功能（早期 `ai.1`/`ai.0.1` 是临时命名，历史备份文件名保留 `ai`）。`CFBundleVersion` 当前为 `8301`（官方 0.44.0 的 83 × 100 + 内部 0.1 对应 01）。
+- 元数据：cherry-pick 官方 release commit `a338590`（commit `3d52f09`）；`c5f487c` 设 `0.44.0-ai.1`，`27ca4d6` 改为 `0.44.0-ai.0.1`，`c5ce66b` 改为 **`0.44.0-our.0.1`** 并新增根目录 `CHANGELOG.md` 与 `AGENTS.md` 自研版本/变更日志规则。更新 `Cargo.toml` workspace + 10 个 chime-* 依赖（含 `chime-llm`）、`Cargo.lock`、`macos/Resources/Info.plist`、`ios/project.yml`。官方 README/站点/cask/`site/releases-manifest.json` 保留官方 0.44.0 上游发布数据；内置更新器按 `-` 截断比较，`0.44.0-our.0.1` 与官方 0.44.0 视为同一基础版本，不会被同版本官方包误判为更新。
+- 验证（observed）：`cargo metadata` 各 workspace crate 显示 `0.44.0-our.0.1`；`cargo test -p chime-core -p chime-ffi --lib` 63 + 30 通过；Swift tests **190** 全通过（含 `testReleaseManifestAndBundleVersionsStayInLockstep`）；此前合并代码后的 phonetics 12 / decoder 26 / core 63 / llm 28 / ffi 30、fmt、目标 crate clippy 已通过。release `make swift-build` 成功，二进制内嵌 `0.44.0-our.0.1+c5ce66b`。
+- 打包与安装：备份旧 `0.44.0-ai.1` app 到 `backups/Chime-v0.44.0-ai.1-20261225.app`（二进制 SHA-256 `9963bb5f…`）；用其资源 + 新 release 二进制 + 新 `Info.plist` 组装 `dist/Chime.app`，ad-hoc codesign `--verify --deep --strict` 通过；安装至 `~/Library/Input Methods/Chime.app`，确认 `CFBundleShortVersionString=0.44.0-our.0.1`、`CFBundleVersion=8301`、安装签名二进制 SHA-256 `72553741e109eb9bb3ebf444c812e0cf4d05c09e25aec553f9fe13c58d286abf`，进程启动（安装检查时 PID 53435）。
+- 备份（保留）：此前 `Chime-v0.43.1-custom-20261225.app`（`29bafad0…`）、`Chime-v0.44.0-ai.1-20261225.app` 及 `config/llm/llm_profiles-pre-v0.44.0-ai.1-20261225.*`（历史命名）；安装前后用户配置未改。
+- 已知真机现象/未覆盖：新 ad-hoc CDHash 访问旧 Keychain item 再次触发 SecurityAgent（需 login keychain 密码；本次未输入密码、未读取/打印 key），需用户点击 **Always Allow** 后补测真实 endpoint AI；Caps Lock/菜单栏英文徽章、双拼 fuzzy/日期候选、M2e 倒序与 AI 召回真机 UI 待补测。自研变更日志维护于根目录 `CHANGELOG.md`。
 
 ## 后续待办
 
-- 已安装 `0.44.0-ai.1`（官方 0.44.0 基础 + 自研内部版本 1）；待用户批准新 CDHash 的 Keychain 权限并补做 Caps Lock/菜单栏徽章/双拼 fuzzy/日期候选/M2e/AI 真机验证；恢复备份见上节。
+- 已安装 `0.44.0-our.0.1`（官方 0.44.0 基础 + 自研内部 SemVer 0.1）；待用户批准新 CDHash 的 Keychain 权限并补做 Caps Lock/菜单栏徽章/双拼 fuzzy/日期候选/M2e/AI 真机验证；恢复备份见上节；后续自研版本按 `0.2` 递增并同步更新根目录 `CHANGELOG.md`。
 - 真机已补测 M1a/M1b/M2a/M2b1/M2d 主交互（Option+Return 胶囊/流式预览/备选循环/Enter 替换/Cmd+Z/Esc；`nihaoshijie` 自动整句 Tab；`nhsj` 多候选 `1/3→3/3` 切换/Tab/撤销；模糊 `zongguo`、混拼 `nihaosj`、混代码 `nihaochrome`、小鹤 `vsgo`）；仍待补测：M2a diff 颜色视觉、设置页多方案 Picker/复制/删除确认/名称编辑/损坏恢复、跨宿主（Chrome/Notes/Terminal）与暗色/窄屏视觉。
 - M2 补真实认证宿主回归与性能优化。
 - M2 引入润色风格/解释模式、个人记忆、增量转换与更多识别能力；语音/多宿主深度打磨。
