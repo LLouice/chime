@@ -263,8 +263,9 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - 日期快捷（#116）：全拼 `rq` 候选面板显示 `1. 日期`、`2. 2026-12-25`、`3. 2026年12月25日`、`4. 2026/12/25`，等待 900ms 后候选仍保持。
 - 自研 M2e / AI 召回：`womne` 首项 `我们`，并出现 `✨ AI 召回`（1/3），Tab 采用当前 AI 候选得到 `我闷`；`nhiao` 首项 `你好`，空格提交 `你好`。
 - 自动整句：`nihaoshijie` 出现 `✨ AI 整句`（1/3 `你好世界`），Tab 提交 `你好世界`；release CLI `chime llm convert-pinyin --text nihaoshijie` 在真实 Keychain + `llm.toml` endpoint 下返回 `你好世界`。
-- 双拼模糊（#115）：临时将 `scheme` 切为 `xiaohe`（测试后已恢复 `full` 并重启）时，`fl` 候选面板 top9 为 `了/里/来/啦/乐/落/两/率/另`，未出现 `黄`；全量词典下排序/配置加载待确认（上游最小词典单测通过）。测试前配置备份在 `backups/config-pre-shuangpin-verify-20261225.toml`，当前配置 SHA-256 与备份一致。
-- 仍未完成：Caps Lock/菜单栏英文徽章的真机交互，以及 `db`/`sl`/`lf` 等完整双拼模糊真机验证（本轮测试中 computer 被 Escape 停止）。
+- 双拼模糊（#115）：临时将 `scheme` 切为 `xiaohe` 并重启（测试后恢复 `full` + `single_letter_shortcuts=true`，当前配置 SHA-256 与备份一致）。`vsgo` → `中国` 证明方案生效；`single_letter_shortcuts=true` 时 `fl` top9 被 `l` 单字母候选占满；关闭单字母后 `fl` 出现 `黄`（#7）/`还`/`换`，`sl` 出现 `双`（#9），`lf` 翻页/展开可见 `人`/`能`/`任`/`仍`，`db` 的 `定` 未进 top9。全量词典 + 个性化排序把模糊候选压后（上游最小词典单测通过），功能存在但排序体验待优化。
+- Caps Lock / 菜单栏英文徽章（#118）：临时设 `english_toggle_key="caps_lock"`（已恢复 `both_shift`）；通过 IOHID 置硬件 Caps 状态并发送 `flagsChanged` 模拟物理按键：Chime 清除硬件 Caps（hw off）、切到 inline English（输入 `abc` 直出、无候选面板），System Events 读到菜单栏 status item tooltip `Chime 当前处于英文输入模式（按 Caps Lock 或点击切回中文）`；再次触发后恢复中文，`nihao` → 候选 `你好`，status item 消失。
+- 仍未完成：物理键盘 Caps Lock 按键本身（本轮用 IOHID+flagsChanged 模拟）；其余列出的真机项已补测。
 
 ## 后续待办
 
