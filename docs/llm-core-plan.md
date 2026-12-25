@@ -276,6 +276,14 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - 免 Keychain 弹窗：Login Keychain 锁定/ACL 及每次 ad-hoc 新 CDHash 会导致 Chime 访问 `app.tyrchen.inputmethod.Chime.llm` 弹 SecurityAgent。已将本机 `llm.toml` 切为 0600 inline key（备份 `backups/llm-pre-inline-20261225.toml`），并修改 Swift `LLMProfilesBootstrapper`/`primeRuntimeKeyBeforeFetch`：inline key 与 active profile 匹配时跳过 Keychain 读取与写回；Rust `LlmConfig` 亦优先 inline。重启与输入验证无 SecurityAgent。注意：若之后在 Settings 保存方案，可能重新写入 Keychain/materialize 空 key。
 - 验证：Rust core 64 / decoder 27 / ffi 30 / llm 28 / phonetics 12；Swift 191（含新增 inline-key 与 lockstep 测试）；用户 `config.toml` 已恢复为 `scheme="full"`、`english_toggle_key="both_shift"`、`single_letter_shortcuts=false`，SHA-256 与用户测试前备份一致。
 
+## 0.44.0-our.0.3 彻底移除 Keychain（2026-12-25，observed；已安装）
+
+- 版本：`0.44.0-our.0.3`，`CFBundleVersion=8303`；commit `6f2de38`（push 到 `origin/our/main`）；已安装 `~/Library/Input Methods/Chime.app`，ad-hoc 签名校验通过，二进制 SHA-256 `a613ebceab5c03ad7f82213c01df749e45a547db283ebf0b62e376eb41e4b444`。
+- 实现：彻底删除 Rust `KEYCHAIN_SERVICE` / `keychain_account` / `load_with_lookup` / `lookup_keychain_secret` / `/usr/bin/security` 子进程与错误提示；彻底删除 Swift `SecurityKeychainBackend` / `LLMKeychainStore` / `LLMKeychainReadResult` / `SecItem*` / `import Security`。`llm.toml`（0600）保存 active 方案 inline `api_key`；`llm_profiles.json`（0600）中每个 `LLMProviderProfile` 保存 `api_key`；bootstrap 对旧 profiles 缺失 key 自动采纳 `llm.toml` inline key 并回写，Rust 忽略旧 `keychain_account` 字段。设置页保存/切换/复制/删除方案只读写两个明文文件；失败回滚恢复 profiles 文件与上一次 runtime key。
+- 验证（observed）：`cargo +nightly fmt --all -- --check` 通过；`cargo clippy -p chime-llm -p chime-ffi -p chime-core -p chime-decoder --lib -- -D warnings` 通过；Rust lib tests phonetics 12 / decoder 27 / core 64 / llm 23 / ffi 30 全通过；Swift tests **171** 全通过（新增/重写 `LLMProfilesStoreTests` 9 项覆盖 inline key bootstrap、profiles round-trip/0600、切换/复制/删除、保存失败回滚与 legacy 兼容）；release CLI `chime llm convert-pinyin --text nihaoshijie` 返回 `你好世界`（真实 endpoint + inline key）。
+- 真机迁移：启动 `0.44.0-our.0.3` 并在 TextEdit 输入后，`llm.toml` 自动去掉 `keychain_account` 且保留 inline key（59 bytes），`llm_profiles.json` active profile `默认配置` 写入 `api_key`（59 bytes），两文件权限均 `0600`；全程无 SecurityAgent 弹窗；用户 `config.toml` 保持 `scheme="full"`、`english_toggle_key="both_shift"`、`single_letter_shortcuts=false`。迁移前备份保留在 `backups/llm-pre-no-keychain-20261225.toml` 与 `backups/llm_profiles-pre-no-keychain-20261225.json`；旧 App 备份 `backups/Chime-v0.44.0-our.0.2-20261225.app`。
+- 遗留：旧 Keychain item（service `app.tyrchen.inputmethod.Chime.llm`）不再被读取，未清理（用户 keychain 锁定/ACL 不稳定，避免触发 SecurityAgent）；可在 keychain 解锁后手动删除。M2c 历史 Keychain 设计由本节取代。
+
 ## 后续待办
 
 - 已安装 `0.44.0-our.0.1`（官方 0.44.0 基础 + 自研内部 SemVer 0.1）；待用户批准新 CDHash 的 Keychain 权限并补做 Caps Lock/菜单栏徽章/双拼 fuzzy/日期候选/M2e/AI 真机验证；恢复备份见上节；后续自研版本按 `0.2` 递增并同步更新根目录 `CHANGELOG.md`。
