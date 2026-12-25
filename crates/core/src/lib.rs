@@ -1977,6 +1977,12 @@ impl ChimeEngine {
             );
             let is_dev = UserStore::is_developer_app(&sess.app_bundle_id);
             let raw_buf = sess.raw_buffer.clone();
+            chime_decoder::prioritize_shuangpin_pair_candidates(
+                &mut sess.all_candidates,
+                &raw_buf,
+                self.config.scheme,
+                &self.config.fuzzy,
+            );
             let now_dt_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());

@@ -2,6 +2,20 @@
 
 本文件记录 Chime 自研分支的变更；上游变更见官方 README/Releases。版本遵循 SemVer 组合规则：`<官方基础版本>-our.<自研内部版本>`，自研内部版本从 `0.1` 开始递增（`0.2`、`0.3`……）。
 
+## [0.44.0-our.0.2] - 2026-12-25
+
+### Fixed
+
+- 双拼（Xiaohe/Ziranma/Microsoft）两键完整音节的 `Exact`/`Fuzzy` 候选在最终排序及 Stage-2 异步神经/个性化重排后保持优先，避免全量词典下被全拼缩写、单字母快捷、代码切换或换键候选压后（如 `fl`→黄、`sl`→双、`db`→定、`lf`→人/能）；保持 Full Pinyin、无效双拼对及 M2e 换键候选行为不变（仅排除 `-24` 级穷举尾部 Unicode 单字）。
+
+### Changed
+
+- 版本号 `0.44.0-our.0.2`；`CFBundleVersion` `8302`。
+
+### Known Issues
+
+- 当前 Karabiner profile 将物理 Caps Lock 映射为 RightCmd+RightOpt；Chime 使用 `english_toggle_key="caps_lock"` 时收不到物理 Caps Lock 的 `flagsChanged`，需调整 Karabiner 映射或改用其他切换键。现有用户配置仍为 `both_shift`。
+
 ## [0.44.0-our.0.1] - 2026-12-25
 
 基于上游 `v0.44.0`（提交 `46dee90`、`073c48b`、`a338590`）的自研首版组合构建。

@@ -1686,6 +1686,12 @@ impl LatticeDecoder {
             });
         }
 
+        prioritize_shuangpin_pair_candidates(
+            &mut full_candidates,
+            raw_input,
+            ctx.scheme,
+            &ctx.fuzzy,
+        );
         full_candidates
     }
 
@@ -3221,6 +3227,43 @@ fn is_mid_syllable_canonical_long(lower: &str) -> bool {
     false
 }
 
+/// Promotes direct two-key Shuangpin pair candidates (`Exact`/`Fuzzy`) ahead of fallback
+/// abbreviations, code-switch, single-letter shortcuts, and pair-swap typos. Stage-2 neural or
+/// personal reranking can otherwise bury the intended syllable (`fl` -> `黄`) under full-lexicon
+/// abbreviations (`分类`/`法律`) or single-key candidates (`了`/`里`). Full Pinyin input and
+/// invalid/incomplete Shuangpin pairs are left untouched.
+pub fn prioritize_shuangpin_pair_candidates(
+    cands: &mut Vec<Candidate>,
+    raw_input: &str,
+    scheme: ShuangpinScheme,
+    fuzzy: &FuzzyConfig,
+) {
+    if scheme == ShuangpinScheme::Full || raw_input.len() != 2 || raw_input.contains('\'') {
+        return;
+    }
+    let bytes = raw_input.as_bytes();
+    let valid_second =
+        bytes[1].is_ascii_lowercase() || (scheme == ShuangpinScheme::Microsoft && bytes[1] == b';');
+    if !bytes[0].is_ascii_lowercase() || !valid_second {
+        return;
+    }
+    if expand_shuangpin_pair_with_fuzzy(scheme, bytes[0], bytes[1], fuzzy).is_empty() {
+        return;
+    }
+    let is_pair_candidate = |c: &Candidate| {
+        c.consumed_bytes == raw_input.len()
+            && c.score > -20.0
+            && c.text.chars().count() == 1
+            && matches!(c.kind, MatchKind::Exact | MatchKind::Fuzzy)
+    };
+    if !cands.iter().any(is_pair_candidate) {
+        return;
+    }
+    let (mut pair, rest): (Vec<_>, Vec<_>) = cands.drain(..).partition(is_pair_candidate);
+    pair.extend(rest);
+    *cands = pair;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4304,5 +4347,66 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn direct_shuangpin_pair_candidates_outrank_fallbacks_and_full_pinyin_is_unchanged() {
+        let mk = |text: &str, score: f32, kind: MatchKind, consumed_bytes: usize| Candidate {
+            text: text.to_string(),
+            score,
+            kind,
+            consumed_bytes,
+        };
+        // Mirrors the real full-lexicon conflict: single-letter shortcut `了`, full-Pinyin-like
+        // abbreviation `分类`, code-switch `DB`, and pair-swap `白` all outscore the direct
+        // Xiaohe fuzzy pair `fl` -> `黄`/`皇` before prioritization.
+        let original = vec![
+            mk("了", 10.0, MatchKind::Abbreviation, 1),
+            mk("分类", 9.0, MatchKind::Abbreviation, 2),
+            mk("黄", -6.0, MatchKind::Fuzzy, 2),
+            mk("皇", -7.0, MatchKind::Exact, 2),
+            mk("DB", 5.0, MatchKind::CodeSwitch, 2),
+            mk("白", 4.0, MatchKind::TypoCorrected, 2),
+            // Exhaustive Unicode single-character tail (`-24` and below) must not displace a
+            // genuinely recovered swapped pair (M2e `lu` -> `双`) when no lexicon pair exists.
+            mk("侓", -24.0, MatchKind::Exact, 2),
+        ];
+        let mut xiaohe = original.clone();
+        prioritize_shuangpin_pair_candidates(
+            &mut xiaohe,
+            "fl",
+            ShuangpinScheme::Xiaohe,
+            &FuzzyConfig::classic(),
+        );
+        let texts: Vec<&str> = xiaohe.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["黄", "皇", "了", "分类", "DB", "白", "侓"]);
+
+        let mut full = original.clone();
+        prioritize_shuangpin_pair_candidates(
+            &mut full,
+            "fl",
+            ShuangpinScheme::Full,
+            &FuzzyConfig::classic(),
+        );
+        let full_texts: Vec<&str> = full.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            full_texts,
+            ["了", "分类", "黄", "皇", "DB", "白", "侓"],
+            "Full Pinyin must keep its existing ordering"
+        );
+
+        let mut fuzzy_off = original.clone();
+        prioritize_shuangpin_pair_candidates(
+            &mut fuzzy_off,
+            "fl",
+            ShuangpinScheme::Xiaohe,
+            &FuzzyConfig::default(),
+        );
+        let fuzzy_off_texts: Vec<&str> = fuzzy_off.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            fuzzy_off_texts,
+            ["了", "分类", "黄", "皇", "DB", "白", "侓"],
+            "disabled fuzzy pair must not reorder unrelated candidates"
+        );
     }
 }
