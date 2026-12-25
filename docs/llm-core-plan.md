@@ -258,6 +258,14 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swift build -Xlinker -L../target/debug -Xlinker -w
 - 备份（保留）：此前 `Chime-v0.43.1-custom-20261225.app`（`29bafad0…`）、`Chime-v0.44.0-ai.1-20261225.app` 及 `config/llm/llm_profiles-pre-v0.44.0-ai.1-20261225.*`（历史命名）；安装前后用户配置未改。
 - 已知真机现象/未覆盖：新 ad-hoc CDHash 访问旧 Keychain item 再次触发 SecurityAgent（需 login keychain 密码；本次未输入密码、未读取/打印 key），需用户点击 **Always Allow** 后补测真实 endpoint AI；Caps Lock/菜单栏英文徽章、双拼 fuzzy/日期候选、M2e 倒序与 AI 召回真机 UI 待补测。自研变更日志维护于根目录 `CHANGELOG.md`。
 
+### 真机补测（2026-12-25，observed；0.44.0-our.0.1）
+
+- 日期快捷（#116）：全拼 `rq` 候选面板显示 `1. 日期`、`2. 2026-12-25`、`3. 2026年12月25日`、`4. 2026/12/25`，等待 900ms 后候选仍保持。
+- 自研 M2e / AI 召回：`womne` 首项 `我们`，并出现 `✨ AI 召回`（1/3），Tab 采用当前 AI 候选得到 `我闷`；`nhiao` 首项 `你好`，空格提交 `你好`。
+- 自动整句：`nihaoshijie` 出现 `✨ AI 整句`（1/3 `你好世界`），Tab 提交 `你好世界`；release CLI `chime llm convert-pinyin --text nihaoshijie` 在真实 Keychain + `llm.toml` endpoint 下返回 `你好世界`。
+- 双拼模糊（#115）：临时将 `scheme` 切为 `xiaohe`（测试后已恢复 `full` 并重启）时，`fl` 候选面板 top9 为 `了/里/来/啦/乐/落/两/率/另`，未出现 `黄`；全量词典下排序/配置加载待确认（上游最小词典单测通过）。测试前配置备份在 `backups/config-pre-shuangpin-verify-20261225.toml`，当前配置 SHA-256 与备份一致。
+- 仍未完成：Caps Lock/菜单栏英文徽章的真机交互，以及 `db`/`sl`/`lf` 等完整双拼模糊真机验证（本轮测试中 computer 被 Escape 停止）。
+
 ## 后续待办
 
 - 已安装 `0.44.0-our.0.1`（官方 0.44.0 基础 + 自研内部 SemVer 0.1）；待用户批准新 CDHash 的 Keychain 权限并补做 Caps Lock/菜单栏徽章/双拼 fuzzy/日期候选/M2e/AI 真机验证；恢复备份见上节；后续自研版本按 `0.2` 递增并同步更新根目录 `CHANGELOG.md`。
