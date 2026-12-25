@@ -1,6 +1,7 @@
 import CChimeFFI
 import Foundation
 import XCTest
+
 @testable import ChimeIME
 
 // MARK: - Test doubles shared with other LLM tests
@@ -62,6 +63,12 @@ final class LLMTestKeychainBackend: LLMKeychainBackend, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _deleteCalls
+    }
+
+    var getCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _getCalls
     }
 
     func set(_ value: String, service: String, account: String) throws {
@@ -189,11 +196,11 @@ final class LLMProfileTestService: @unchecked Sendable {
             return LLMFfiResponse(ok: false, text: "", error: persistFailure)
         }
         if let keychain,
-           let data = json.data(using: .utf8),
-           var saved = try? JSONDecoder().decode(LLMConfigDTO.self, from: data)
+            let data = json.data(using: .utf8),
+            var saved = try? JSONDecoder().decode(LLMConfigDTO.self, from: data)
         {
             if saved.api_key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               !saved.keychain_account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                !saved.keychain_account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             {
                 saved.api_key = (try? keychain.get(account: saved.keychain_account)) ?? ""
             }
@@ -355,20 +362,20 @@ final class LLMProfilesStoreTests: XCTestCase {
         let path = dir.appendingPathComponent("llm.toml").path
         let account = "missing-account-\(UUID().uuidString)"
         let toml = """
-        enabled = true
-        base_url = "http://127.0.0.1:8117/v1"
-        api_key = ""
-        keychain_account = "\(account)"
-        model = "group/test"
-        temperature = 0.3
-        max_tokens = 512
-        timeout_ms = 15000
-        streaming = true
-        action_hotkey = "option_return"
-        auto_pinyin = true
-        auto_pinyin_delay_ms = 300
-        auto_pinyin_min_chars = 6
-        """
+            enabled = true
+            base_url = "http://127.0.0.1:8117/v1"
+            api_key = ""
+            keychain_account = "\(account)"
+            model = "group/test"
+            temperature = 0.3
+            max_tokens = 512
+            timeout_ms = 15000
+            streaming = true
+            action_hotkey = "option_return"
+            auto_pinyin = true
+            auto_pinyin_delay_ms = 300
+            auto_pinyin_min_chars = 6
+            """
         try toml.write(toFile: path, atomically: true, encoding: .utf8)
         defer { LLMConfigCodec.setRuntimeAPIKey(nil, configPath: path) }
 
@@ -454,7 +461,7 @@ final class LLMProfilesStoreTests: XCTestCase {
             Set(profiles[0].keys),
             Set([
                 "id", "name", "base_url", "model", "temperature", "max_tokens",
-                "timeout_ms", "streaming"
+                "timeout_ms", "streaming",
             ])
         )
     }
@@ -592,7 +599,8 @@ final class LLMProfilesStoreTests: XCTestCase {
         try ctx.store.save(document)
         ctx.backend.seed("sk-keychain-a", for: "profile-a")
 
-        var loaded = legacyConfig(key: "sk-stale-plaintext", base: "https://stale/v1", model: "stale")
+        var loaded = legacyConfig(
+            key: "sk-stale-plaintext", base: "https://stale/v1", model: "stale")
         loaded.keychain_account = "legacy-account"
         let recorder = LLMRuntimeRecorder()
         let service = LLMProfileTestService(keychain: ctx.keychain)
@@ -685,6 +693,41 @@ final class LLMProfilesStoreTests: XCTestCase {
         )
         XCTAssertEqual(outcome.config.api_key, "sk-keychain-a")
         XCTAssertEqual(outcome.config.keychain_account, "profile-a")
+        XCTAssertEqual(service.persistCalls, 0)
+    }
+
+    func testBootstrapExistingProfilesPrefersInlineKeyWithoutTouchingKeychain() throws {
+        let ctx = makeLLMTestProfilesContext()
+        defer { ctx.cleanup() }
+        let profile = LLMProviderProfile(
+            id: "profile-a",
+            name: "方案 A",
+            base_url: "https://legacy.example/v1",
+            model: "legacy-model",
+            temperature: 0.4,
+            max_tokens: 640,
+            timeout_ms: 18_000,
+            streaming: true
+        )
+        try ctx.store.save(LLMProfilesDocument(active_profile_id: "profile-a", profiles: [profile]))
+        // Any Keychain access would fail or prompt on a locked/ad-hoc item; inline key must win
+        // and skip SecItemCopyMatching entirely.
+        ctx.backend.seed("sk-keychain-stale", for: "profile-a")
+        ctx.backend.setFailures(get: true)
+        var loaded = legacyConfig(key: "sk-inline-valid")
+        loaded.keychain_account = "profile-a"
+        let service = LLMProfileTestService()
+        let outcome = LLMProfilesBootstrapper.bootstrap(
+            loaded: loaded,
+            store: ctx.store,
+            persist: { service.persist($0) },
+            setRuntimeKey: { _ in }
+        )
+        XCTAssertEqual(outcome.config.api_key, "sk-inline-valid")
+        XCTAssertEqual(outcome.config.keychain_account, "profile-a")
+        XCTAssertFalse(outcome.migrated)
+        XCTAssertNil(outcome.warning)
+        XCTAssertEqual(ctx.backend.getCalls, 0)
         XCTAssertEqual(service.persistCalls, 0)
     }
 
@@ -904,7 +947,8 @@ final class LLMProfilesStoreTests: XCTestCase {
         before = service2.persistCalls
         store2.selectProfile(id: profileB)
         await waitForLLMCondition {
-            !store2.isBusy && store2.activeProfileID == profileB && service2.persistCalls == before + 2
+            !store2.isBusy && store2.activeProfileID == profileB
+                && service2.persistCalls == before + 2
         }
         XCTAssertEqual(store2.config.api_key, "sk-B")
         XCTAssertEqual(store2.config.keychain_account, profileB)
@@ -999,7 +1043,8 @@ final class LLMProfilesStoreTests: XCTestCase {
         let beforeSwitch = service.persistCalls
         store.selectProfile(id: profileA)
         await waitForLLMCondition {
-            !store.isBusy && store.activeProfileID == profileA && service.persistCalls == beforeSwitch + 2
+            !store.isBusy && store.activeProfileID == profileA
+                && service.persistCalls == beforeSwitch + 2
         }
         XCTAssertEqual(store.config.api_key, "sk-legacy")
         XCTAssertEqual(store.config.keychain_account, profileA)
@@ -1054,7 +1099,8 @@ final class LLMProfilesStoreTests: XCTestCase {
             timeout_ms: 15_000,
             streaming: true
         )
-        try ctx.store.save(LLMProfilesDocument(active_profile_id: "profile-a", profiles: [profileA]))
+        try ctx.store.save(
+            LLMProfilesDocument(active_profile_id: "profile-a", profiles: [profileA]))
         ctx.backend.seed("sk-key-a", for: "profile-a")
         var loaded = legacyConfig(key: "", base: profileA.base_url, model: profileA.model)
         loaded.temperature = profileA.temperature
@@ -1069,8 +1115,8 @@ final class LLMProfilesStoreTests: XCTestCase {
         await waitForLLMCondition {
             !store.isBusy && store.isLoaded && store.profiles.count == 1
         }
-        XCTAssertEqual(recorder.events, ["runtime:sk-key-a", "fetch"])
-        XCTAssertEqual(recorder.keys, ["sk-key-a"])
+        XCTAssertEqual(recorder.events, ["runtime:<nil>", "fetch", "runtime:sk-key-a"])
+        XCTAssertEqual(recorder.keys, [nil, "sk-key-a"])
         XCTAssertEqual(store.config.api_key, "sk-key-a")
         XCTAssertEqual(store.config.keychain_account, "profile-a")
 
@@ -1154,7 +1200,7 @@ final class LLMProfilesStoreTests: XCTestCase {
         await waitForLLMCondition { !store.isBusy && service.persistCalls == before + 1 }
         XCTAssertEqual(
             recorder.events,
-            ["runtime:sk-new", "persist", "runtime:sk-new", "fetch"]
+            ["runtime:sk-new", "persist", "runtime:<nil>", "fetch", "runtime:sk-new"]
         )
         XCTAssertEqual(ctx.backend.value(for: activeID), "sk-new")
         XCTAssertEqual(store.config.api_key, "sk-new")
@@ -1204,7 +1250,8 @@ final class LLMProfilesStoreTests: XCTestCase {
         var before = service.persistCalls
         store.selectProfile(id: "profile-a")
         await waitForLLMCondition {
-            !store.isBusy && store.activeProfileID == "profile-a" && service.persistCalls == before + 2
+            !store.isBusy && store.activeProfileID == "profile-a"
+                && service.persistCalls == before + 2
         }
         XCTAssertEqual(
             recorder.events,
@@ -1281,7 +1328,8 @@ final class LLMProfilesStoreTests: XCTestCase {
             streaming: true
         )
         try ctx.store.save(LLMProfilesDocument(active_profile_id: "profile-a", profiles: [profile]))
-        var loaded = legacyConfig(key: "sk-plain-fallback", base: profile.base_url, model: profile.model)
+        var loaded = legacyConfig(
+            key: "sk-plain-fallback", base: profile.base_url, model: profile.model)
         loaded.temperature = profile.temperature
         loaded.max_tokens = profile.max_tokens
         loaded.timeout_ms = profile.timeout_ms
@@ -1292,7 +1340,10 @@ final class LLMProfilesStoreTests: XCTestCase {
         let outcome = LLMProfilesBootstrapper.bootstrap(
             loaded: loaded,
             store: ctx.store,
-            persist: { recorder.record("persist"); return service.persist($0) },
+            persist: {
+                recorder.record("persist")
+                return service.persist($0)
+            },
             setRuntimeKey: { recorder.setKey($0) }
         )
 
@@ -1340,12 +1391,15 @@ final class LLMProfilesStoreTests: XCTestCase {
             streaming: true
         )
         try ctx.store.save(LLMProfilesDocument(active_profile_id: "profile-a", profiles: [profile]))
-        var loaded = legacyConfig(key: "sk-plain-fallback", base: profile.base_url, model: profile.model)
+        var loaded = legacyConfig(
+            key: "sk-plain-fallback", base: profile.base_url, model: profile.model)
         loaded.temperature = profile.temperature
         loaded.max_tokens = profile.max_tokens
         loaded.timeout_ms = profile.timeout_ms
         loaded.streaming = profile.streaming
-        loaded.keychain_account = "profile-a"
+        // Empty account selects the legacy Keychain-retry migration path (a matching non-empty
+        // account with an inline key now intentionally keeps the inline key without Keychain).
+        loaded.keychain_account = ""
 
         ctx.backend.setFailures(set: true)
         let service = LLMProfileTestService(keychain: ctx.keychain)
@@ -1415,10 +1469,12 @@ final class LLMProfilesStoreTests: XCTestCase {
     func testCorruptProfilesFileBacksUpWarnsAndClearsRuntimeKeyBeforeFetch() async throws {
         let ctx = makeLLMTestProfilesContext()
         defer { ctx.cleanup() }
-        try FileManager.default.createDirectory(at: ctx.directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: ctx.directory, withIntermediateDirectories: true)
         let corruptText = "{ not valid json"
         try corruptText.write(to: ctx.fileURL, atomically: true, encoding: .utf8)
-        let service = LLMProfileTestService(fetchedConfig: legacyConfig(key: ""), keychain: ctx.keychain)
+        let service = LLMProfileTestService(
+            fetchedConfig: legacyConfig(key: ""), keychain: ctx.keychain)
         let recorder = LLMRuntimeRecorder()
         let store = makeStore(service: service, context: ctx, recorder: recorder)
         store.ensureLoaded()
@@ -1500,7 +1556,8 @@ final class LLMProfilesStoreTests: XCTestCase {
         let before = service.persistCalls
         store.selectProfile(id: "profile-b")
         await waitForLLMCondition {
-            !store.isBusy && store.activeProfileID == "profile-b" && service.persistCalls == before + 2
+            !store.isBusy && store.activeProfileID == "profile-b"
+                && service.persistCalls == before + 2
         }
 
         // A was saved first (profile, Keychain, profiles JSON, llm.toml).

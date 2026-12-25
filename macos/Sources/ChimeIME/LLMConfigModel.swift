@@ -120,19 +120,27 @@ public struct LLMConfigDTO: Codable, Sendable, Equatable {
         self.base_url = try c.decodeIfPresent(String.self, forKey: .base_url) ?? fallback.base_url
         self.api_key = try c.decodeIfPresent(String.self, forKey: .api_key) ?? fallback.api_key
         self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? fallback.model
-        self.temperature = try c.decodeIfPresent(Double.self, forKey: .temperature) ?? fallback.temperature
-        self.max_tokens = try c.decodeIfPresent(UInt32.self, forKey: .max_tokens) ?? fallback.max_tokens
-        self.timeout_ms = try c.decodeIfPresent(UInt64.self, forKey: .timeout_ms) ?? fallback.timeout_ms
+        self.temperature =
+            try c.decodeIfPresent(Double.self, forKey: .temperature) ?? fallback.temperature
+        self.max_tokens =
+            try c.decodeIfPresent(UInt32.self, forKey: .max_tokens) ?? fallback.max_tokens
+        self.timeout_ms =
+            try c.decodeIfPresent(UInt64.self, forKey: .timeout_ms) ?? fallback.timeout_ms
         self.streaming = try c.decodeIfPresent(Bool.self, forKey: .streaming) ?? fallback.streaming
-        self.action_hotkey = try c.decodeIfPresent(String.self, forKey: .action_hotkey)
+        self.action_hotkey =
+            try c.decodeIfPresent(String.self, forKey: .action_hotkey)
             ?? fallback.action_hotkey
-        self.auto_pinyin = try c.decodeIfPresent(Bool.self, forKey: .auto_pinyin)
+        self.auto_pinyin =
+            try c.decodeIfPresent(Bool.self, forKey: .auto_pinyin)
             ?? fallback.auto_pinyin
-        self.auto_pinyin_delay_ms = try c.decodeIfPresent(UInt32.self, forKey: .auto_pinyin_delay_ms)
+        self.auto_pinyin_delay_ms =
+            try c.decodeIfPresent(UInt32.self, forKey: .auto_pinyin_delay_ms)
             ?? fallback.auto_pinyin_delay_ms
-        self.auto_pinyin_min_chars = try c.decodeIfPresent(UInt32.self, forKey: .auto_pinyin_min_chars)
+        self.auto_pinyin_min_chars =
+            try c.decodeIfPresent(UInt32.self, forKey: .auto_pinyin_min_chars)
             ?? fallback.auto_pinyin_min_chars
-        self.keychain_account = try c.decodeIfPresent(String.self, forKey: .keychain_account)
+        self.keychain_account =
+            try c.decodeIfPresent(String.self, forKey: .keychain_account)
             ?? fallback.keychain_account
     }
 
@@ -226,17 +234,17 @@ public enum LLMConfigCodec {
             normalizedPath = nil
         }
         switch (normalizedKey, normalizedPath) {
-        case let (key?, path?):
+        case (let key?, let path?):
             key.withCString { keyC in
                 path.withCString { pathC in
                     chime_llm_set_runtime_api_key(keyC, pathC)
                 }
             }
-        case let (key?, nil):
+        case (let key?, nil):
             key.withCString { keyC in
                 chime_llm_set_runtime_api_key(keyC, nil)
             }
-        case let (nil, path?):
+        case (nil, let path?):
             path.withCString { pathC in
                 chime_llm_set_runtime_api_key(nil, pathC)
             }
@@ -468,7 +476,8 @@ private struct LLMRefreshSnapshot: Sendable {
 }
 
 private enum LLMSaveProfileOutcome: Sendable {
-    case success(profile: LLMProviderProfile, profiles: [LLMProviderProfile], activeProfileID: String)
+    case success(
+        profile: LLMProviderProfile, profiles: [LLMProviderProfile], activeProfileID: String)
     case failure(String)
 }
 
@@ -645,7 +654,8 @@ public final class LLMSettingsStore: ObservableObject {
         let persister = persistConfigImpl
         let runtimeSet = makeRuntimeKeySetter()
         saveTask = Task { [weak self] in
-            let outcome = await Task.detached(priority: .userInitiated) { () -> LLMSaveProfileOutcome in
+            let outcome = await Task.detached(priority: .userInitiated) {
+                () -> LLMSaveProfileOutcome in
                 Self.performDraftSave(
                     plan: savedPlan,
                     store: profilesStore,
@@ -712,11 +722,13 @@ public final class LLMSettingsStore: ObservableObject {
             active_profile_id: targetProfile.id,
             profiles: plan.profiles
         )
-        guard let targetMaterializedJSON = Self.materializedConfigJSON(
-            config: plan.config,
-            profile: targetProfile,
-            keychainAccount: targetProfile.id
-        ) else {
+        guard
+            let targetMaterializedJSON = Self.materializedConfigJSON(
+                config: plan.config,
+                profile: targetProfile,
+                keychainAccount: targetProfile.id
+            )
+        else {
             statusIsError = true
             statusMessage = "无法编码 AI 配置"
             return
@@ -734,7 +746,8 @@ public final class LLMSettingsStore: ObservableObject {
         let targetJSON = targetMaterializedJSON
 
         Task { [weak self] in
-            let outcome = await Task.detached(priority: .userInitiated) { () -> LLMSelectProfileOutcome in
+            let outcome = await Task.detached(priority: .userInitiated) {
+                () -> LLMSelectProfileOutcome in
                 let saved = Self.performDraftSave(
                     plan: savePlan,
                     store: profilesStore,
@@ -745,7 +758,8 @@ public final class LLMSettingsStore: ObservableObject {
                     return .failureStageA(message)
                 }
 
-                let targetKeyResult = Self.readKeychainResult(profilesStore, account: selectedTarget.id)
+                let targetKeyResult = Self.readKeychainResult(
+                    profilesStore, account: selectedTarget.id)
                 let targetKey: String?
                 switch targetKeyResult {
                 case .value(let value):
@@ -868,11 +882,13 @@ public final class LLMSettingsStore: ObservableObject {
             active_profile_id: createdID,
             profiles: newProfiles
         )
-        guard let materializedJSON = Self.materializedConfigJSON(
-            config: currentConfig,
-            profile: newProfile,
-            keychainAccount: createdID
-        ) else {
+        guard
+            let materializedJSON = Self.materializedConfigJSON(
+                config: currentConfig,
+                profile: newProfile,
+                keychainAccount: createdID
+            )
+        else {
             isManagingProfiles = false
             statusIsError = true
             statusMessage = "无法编码 AI 配置"
@@ -891,7 +907,8 @@ public final class LLMSettingsStore: ObservableObject {
         let baseAccountID = baseID
 
         Task { [weak self] in
-            let outcome = await Task.detached(priority: .userInitiated) { () -> LLMProfileOperationOutcome in
+            let outcome = await Task.detached(priority: .userInitiated) {
+                () -> LLMProfileOperationOutcome in
                 let previousFile = profilesStore.loadResult()
                 if case .failure(let message) = previousFile {
                     return .failure(message)
@@ -1000,11 +1017,13 @@ public final class LLMSettingsStore: ObservableObject {
             active_profile_id: nextProfile.id,
             profiles: remainingProfiles
         )
-        guard let materializedJSON = Self.materializedConfigJSON(
-            config: currentConfig,
-            profile: nextProfile,
-            keychainAccount: nextProfile.id
-        ) else {
+        guard
+            let materializedJSON = Self.materializedConfigJSON(
+                config: currentConfig,
+                profile: nextProfile,
+                keychainAccount: nextProfile.id
+            )
+        else {
             isManagingProfiles = false
             statusIsError = true
             statusMessage = "无法编码 AI 配置"
@@ -1019,7 +1038,8 @@ public final class LLMSettingsStore: ObservableObject {
         let nextDocument = newDocument
 
         Task { [weak self] in
-            let outcome = await Task.detached(priority: .userInitiated) { () -> LLMProfileOperationOutcome in
+            let outcome = await Task.detached(priority: .userInitiated) {
+                () -> LLMProfileOperationOutcome in
                 let previousFile = profilesStore.loadResult()
                 if case .failure(let message) = previousFile {
                     return .failure(message)
@@ -1097,7 +1117,8 @@ public final class LLMSettingsStore: ObservableObject {
                 self.clearTestResult()
                 if missingKey {
                     self.statusIsError = true
-                    self.statusMessage = "已删除配置方案「\(deleted.displayName)」，当前：\(next.displayName)（方案缺少 API Key，请填写后保存）"
+                    self.statusMessage =
+                        "已删除配置方案「\(deleted.displayName)」，当前：\(next.displayName)（方案缺少 API Key，请填写后保存）"
                 } else {
                     self.statusIsError = false
                     self.statusMessage = "已删除配置方案「\(deleted.displayName)」，当前：\(next.displayName)"
@@ -1127,8 +1148,8 @@ public final class LLMSettingsStore: ObservableObject {
             let response = await Task.detached(priority: .userInitiated) {
                 var effectiveKey = draftKey
                 if Self.normalizedRuntimeKey(effectiveKey) == nil,
-                   !activeID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   let stored = Self.readKeychain(profilesStore, account: activeID)
+                    !activeID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                    let stored = Self.readKeychain(profilesStore, account: activeID)
                 {
                     effectiveKey = stored
                 }
@@ -1248,20 +1269,13 @@ public final class LLMSettingsStore: ObservableObject {
     }
 
     private nonisolated static func primeRuntimeKeyBeforeFetch(
-        store: LLMProfilesStore,
+        store _: LLMProfilesStore,
         setRuntimeKey: @Sendable (String?) -> Void
     ) {
-        let key: String?
-        if case .document(let doc) = store.loadResult(),
-           let active = doc.profiles.first(where: { $0.id == doc.active_profile_id })
-               ?? doc.profiles.first
-        {
-            key = readKeychain(store, account: active.id)
-        } else {
-            // Missing/corrupt profiles file: clear any stale runtime override from an old profile.
-            key = nil
-        }
-        setRuntimeKey(key)
+        // Do not touch Keychain before `llm.toml` is fetched: the bootstrap step resolves an
+        // inline api_key without SecItem access (avoiding SecurityAgent on locked/ad-hoc items)
+        // and syncs the resolved runtime key immediately afterwards.
+        setRuntimeKey(nil)
     }
 
     private func resolvedActiveProfileName(fallback: String) -> String {
@@ -1298,7 +1312,9 @@ public final class LLMSettingsStore: ObservableObject {
         return "\(first) \(index)"
     }
 
-    private nonisolated static func readKeychain(_ store: LLMProfilesStore, account: String) -> String? {
+    private nonisolated static func readKeychain(_ store: LLMProfilesStore, account: String)
+        -> String?
+    {
         store.keychain.readResult(account: account).value
     }
 
@@ -1369,7 +1385,8 @@ public final class LLMSettingsStore: ObservableObject {
                 return .failure(error)
             }
             var list = existingProfiles
-            list[index] = LLMProviderProfile(id: profileID, name: profileName, config: currentConfig)
+            list[index] = LLMProviderProfile(
+                id: profileID, name: profileName, config: currentConfig)
             updatedProfiles = list
         } else {
             profileName = resolvedActiveProfileName(fallback: "默认配置")
@@ -1383,7 +1400,8 @@ public final class LLMSettingsStore: ObservableObject {
             ) {
                 return .failure(error)
             }
-            let profile = LLMProviderProfile(id: profileID, name: profileName, config: currentConfig)
+            let profile = LLMProviderProfile(
+                id: profileID, name: profileName, config: currentConfig)
             if let index = existingProfiles.firstIndex(where: { $0.id == profileID }) {
                 var list = existingProfiles
                 list[index] = profile
@@ -1396,11 +1414,13 @@ public final class LLMSettingsStore: ObservableObject {
             return .failure("无法更新配置方案")
         }
         let document = LLMProfilesDocument(active_profile_id: profileID, profiles: updatedProfiles)
-        guard let json = Self.materializedConfigJSON(
-            config: currentConfig,
-            profile: profile,
-            keychainAccount: profileID
-        ) else {
+        guard
+            let json = Self.materializedConfigJSON(
+                config: currentConfig,
+                profile: profile,
+                keychainAccount: profileID
+            )
+        else {
             return .failure("无法编码 AI 配置")
         }
         return .success(

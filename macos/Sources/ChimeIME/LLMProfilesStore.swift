@@ -475,7 +475,16 @@ public enum LLMProfilesBootstrapper {
                 ? loadedKey
                 : nil
 
-            let activeKeyResult = store.keychain.readResult(account: active.id)
+            // When `llm.toml` already carries an inline key for the active profile, use it
+            // directly and skip SecItemCopyMatching: a locked/ad-hoc-signed Keychain item would
+            // otherwise pop SecurityAgent on every launch/build. Keychain lookup remains the
+            // fallback for the legacy empty-api_key mode.
+            let usePlaintextKey =
+                !loadedAccount.isEmpty && loadedAccount == active.id && hasLoadedKey
+            let activeKeyResult: LLMKeychainReadResult =
+                usePlaintextKey
+                ? .value(loadedKey)
+                : store.keychain.readResult(account: active.id)
             let activeKey: String?
             switch activeKeyResult {
             case .value(let value):
@@ -488,7 +497,7 @@ public enum LLMProfilesBootstrapper {
             }
 
             let resolvedKey = activeKey ?? plaintextFallbackKey ?? ""
-            var keychainReady = activeKey != nil
+            var keychainReady = activeKey != nil && !usePlaintextKey
             var migrated = false
 
             if activeKey == nil, case .missing = activeKeyResult,
