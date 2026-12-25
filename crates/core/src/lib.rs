@@ -3231,6 +3231,12 @@ impl ChimeEngine {
                 }
             }
         }
+        chime_decoder::prioritize_shuangpin_pair_candidates(
+            &mut cands,
+            &raw_clone,
+            self.config.scheme,
+            &self.config.fuzzy,
+        );
         self.sessions[idx].all_candidates = cands;
         self.normalize_and_dedup_candidates(idx);
         self.inject_live_entity_stage1_matches(idx, &raw_clone);
