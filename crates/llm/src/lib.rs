@@ -12,15 +12,14 @@
 use std::{
     borrow::Cow,
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -28,9 +27,6 @@ use thiserror::Error;
 
 /// Default config path relative to `$HOME` on macOS.
 pub const DEFAULT_CONFIG_RELATIVE_PATH: &str = "Library/Application Support/Chime/llm.toml";
-
-/// Keychain service name shared with Chime's Swift Keychain store.
-pub const KEYCHAIN_SERVICE: &str = "app.tyrchen.inputmethod.Chime.llm";
 
 /// Default OpenAI-compatible endpoint (local Magpie gateway on the developer machine).
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8117/v1";
@@ -257,11 +253,8 @@ pub struct LlmConfig {
     pub enabled: bool,
     /// OpenAI-compatible base URL, optionally ending in `/v1`.
     pub base_url: String,
-    /// Bearer API key. Kept only in the local config file.
+    /// Bearer API key. Kept only in the local `llm.toml` file (0600).
     pub api_key: String,
-    /// macOS Keychain account (profile id) used to resolve `api_key` when it is empty.
-    #[serde(default)]
-    pub keychain_account: String,
     /// Chat model id served by the endpoint.
     pub model: String,
     /// Sampling temperature (`0.0..=2.0`).
@@ -288,7 +281,6 @@ impl Default for LlmConfig {
             enabled: false,
             base_url: DEFAULT_BASE_URL.to_string(),
             api_key: String::new(),
-            keychain_account: String::new(),
             model: DEFAULT_MODEL.to_string(),
             temperature: 0.3,
             max_tokens: 512,
@@ -313,39 +305,21 @@ impl LlmConfig {
         home.join(DEFAULT_CONFIG_RELATIVE_PATH)
     }
 
-    /// Loads and validates an explicit config path.
-    ///
-    /// When `api_key` is empty and `keychain_account` is non-empty on macOS, the key is resolved
-    /// from the login Keychain via `/usr/bin/security` before validation.
+    /// Loads and validates an explicit config path. The API key comes from the inline
+    /// `api_key` field in `llm.toml` (0600); no Keychain/security lookup is performed.
     ///
     /// # Errors
     ///
     /// Returns [`LlmError::Io`] when the file cannot be read, [`LlmError::Toml`] for malformed
     /// TOML, or [`LlmError::Config`] when required request fields are invalid.
     pub fn load(path: &Path) -> Result<Self, LlmError> {
-        Self::load_with_lookup(path, lookup_keychain_secret)
-    }
-
-    /// Loads and validates `path`, using `lookup` to resolve an empty `api_key` from
-    /// `keychain_account`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LlmError`] for config I/O/TOML/validation failures, including a missing API key
-    /// when `lookup` returns `None` or a blank secret.
-    pub fn load_with_lookup(
-        path: &Path,
-        lookup: impl FnOnce(&str) -> Option<String>,
-    ) -> Result<Self, LlmError> {
-        let text = fs::read_to_string(path)?;
-        let cfg: Self = toml::from_str(&text)?;
-        cfg.resolve_api_key_with(lookup)
+        Self::load_with_runtime_api_key(path, None)
     }
 
     /// Loads and validates `path`, preferring a non-empty runtime API key override.
     ///
-    /// A non-empty `runtime_api_key` overrides any inline file key and skips Keychain lookup.
-    /// `None`/blank falls back to the normal inline-key-then-Keychain behavior.
+    /// A non-empty `runtime_api_key` overrides the inline file key; `None`/blank falls back to
+    /// the inline `api_key` in `llm.toml`.
     ///
     /// # Errors
     ///
@@ -354,55 +328,13 @@ impl LlmConfig {
         path: &Path,
         runtime_api_key: Option<&str>,
     ) -> Result<Self, LlmError> {
-        Self::load_with_runtime_api_key_and_lookup(path, runtime_api_key, lookup_keychain_secret)
-    }
-
-    fn load_with_runtime_api_key_and_lookup(
-        path: &Path,
-        runtime_api_key: Option<&str>,
-        lookup: impl FnOnce(&str) -> Option<String>,
-    ) -> Result<Self, LlmError> {
         let text = fs::read_to_string(path)?;
-        let cfg: Self = toml::from_str(&text)?;
+        let mut cfg: Self = toml::from_str(&text)?;
         if let Some(key) = runtime_api_key.map(str::trim).filter(|key| !key.is_empty()) {
-            let mut cfg = cfg;
             cfg.api_key = key.to_string();
-            cfg.validate()?;
-            Ok(cfg)
-        } else {
-            cfg.resolve_api_key_with(lookup)
         }
-    }
-
-    /// Resolves an empty `api_key` through `keychain_account` using `lookup`, then validates.
-    ///
-    /// An inline non-empty `api_key` always wins and `lookup` is not called.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LlmError::Config`] when validation fails after resolution.
-    pub fn resolve_api_key_with(
-        mut self,
-        lookup: impl FnOnce(&str) -> Option<String>,
-    ) -> Result<Self, LlmError> {
-        if self.api_key.trim().is_empty() && !self.keychain_account.trim().is_empty() {
-            let account = self.keychain_account.trim();
-            let secret = lookup(account)
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty());
-            match secret {
-                Some(secret) => self.api_key = secret,
-                None => {
-                    return Err(LlmError::Config(format!(
-                        "api_key is empty; macOS Keychain lookup failed for service \
-                         {KEYCHAIN_SERVICE} account {account}; set api_key in llm.toml or check \
-                         Keychain access"
-                    )));
-                }
-            }
-        }
-        self.validate()?;
-        Ok(self)
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// Loads the default config file, returning `None` when it does not exist.
@@ -505,104 +437,6 @@ impl LlmConfig {
     #[must_use]
     pub fn normalized_base_url(&self) -> String {
         self.base_url.trim().trim_end_matches('/').to_string()
-    }
-}
-
-/// Looks up an API key for `account` in the macOS login Keychain.
-///
-/// Uses `/usr/bin/security find-generic-password -s <service> -a <account> -w`. Returns a trimmed
-/// non-empty secret on success, or `None` on non-macOS, command failure, or empty output.
-#[must_use]
-pub fn lookup_keychain_secret(account: &str) -> Option<String> {
-    let account = account.trim();
-    if account.is_empty() {
-        return None;
-    }
-    lookup_keychain_secret_platform(account)
-}
-
-#[cfg(target_os = "macos")]
-const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(2);
-#[cfg(target_os = "macos")]
-const KEYCHAIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
-
-#[cfg(target_os = "macos")]
-fn lookup_keychain_secret_platform(account: &str) -> Option<String> {
-    let (success, stdout) = command_output_with_timeout(
-        "/usr/bin/security",
-        &[
-            "find-generic-password",
-            "-s",
-            KEYCHAIN_SERVICE,
-            "-a",
-            account,
-            "-w",
-        ],
-        KEYCHAIN_TIMEOUT,
-        KEYCHAIN_POLL_INTERVAL,
-    )?;
-    parse_security_output(success, &stdout)
-}
-
-/// Runs `program` with `args`, capturing stdout with a bounded wait; kills/reaps on timeout.
-#[cfg(any(target_os = "macos", test))]
-fn command_output_with_timeout(
-    program: &str,
-    args: &[&str],
-    timeout: Duration,
-    poll_interval: Duration,
-) -> Option<(bool, Vec<u8>)> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                thread::sleep(poll_interval);
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-    let mut stdout = Vec::new();
-    if let Some(mut pipe) = child.stdout.take()
-        && pipe.read_to_end(&mut stdout).is_err()
-    {
-        return None;
-    }
-    Some((status.success(), stdout))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn lookup_keychain_secret_platform(_account: &str) -> Option<String> {
-    None
-}
-
-/// Parses `security` command success/stdout into a trimmed non-empty secret.
-fn parse_security_output(success: bool, stdout: &[u8]) -> Option<String> {
-    if !success {
-        return None;
-    }
-    let text = String::from_utf8_lossy(stdout);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
     }
 }
 
@@ -2024,7 +1858,6 @@ mod tests {
             enabled: true,
             base_url: base_url.to_string(),
             api_key: "sk-test-key".to_string(),
-            keychain_account: String::new(),
             model: "test-model".to_string(),
             temperature: 0.3,
             max_tokens: 128,
@@ -2050,7 +1883,6 @@ mod tests {
         assert!(cfg.enabled);
         assert_eq!(cfg.model, DEFAULT_MODEL);
         assert_eq!(cfg.max_tokens, 512);
-        assert_eq!(cfg.keychain_account, "");
         assert!(cfg.streaming);
         assert_eq!(cfg.action_hotkey, "option_return");
         assert!(cfg.auto_pinyin);
@@ -2182,74 +2014,21 @@ mod tests {
     }
 
     #[test]
-    fn keychain_account_round_trips_through_toml_and_json_with_defaults() {
-        assert_eq!(LlmConfig::default().keychain_account, "");
-        let cfg = LlmConfig {
-            enabled: true,
-            api_key: "sk-inline".to_string(),
-            keychain_account: "profile-uuid".to_string(),
-            ..LlmConfig::default()
-        };
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("llm.toml");
-        cfg.save(&path).expect("save");
-        let raw = fs::read_to_string(&path).expect("read");
-        assert!(raw.contains("keychain_account = \"profile-uuid\""));
-        let parsed: LlmConfig = toml::from_str(&raw).expect("toml parse");
-        assert_eq!(parsed, cfg);
-        let json = serde_json::to_string(&cfg).expect("json");
-        assert!(json.contains("\"keychain_account\":\"profile-uuid\""));
-        let parsed_json: LlmConfig = serde_json::from_str(&json).expect("json parse");
-        assert_eq!(parsed_json, cfg);
-        let default_json: LlmConfig = serde_json::from_str("{}").expect("json defaults");
-        assert_eq!(default_json.keychain_account, "");
-    }
-
-    #[test]
-    fn load_resolves_keychain_account_through_injected_lookup() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("llm.toml");
-        fs::write(
-            &path,
-            "enabled = true\nbase_url = \"http://127.0.0.1:8117/v1\"\napi_key = \
-             \"\"\nkeychain_account = \" profile-uuid \"\n",
-        )
-        .expect("write");
-        let mut seen = String::new();
-        let cfg = LlmConfig::load_with_lookup(&path, |account| {
-            seen = account.to_string();
-            Some("  sk-keychain-secret\n".to_string())
-        })
-        .expect("resolved load");
-        assert_eq!(seen, "profile-uuid");
-        assert_eq!(cfg.api_key, "sk-keychain-secret");
-        assert_eq!(cfg.keychain_account, " profile-uuid ");
-
-        let err = LlmConfig::load_with_lookup(&path, |_| None).expect_err("missing keychain key");
-        let message = err.to_string();
-        assert!(message.contains("api_key"));
-        assert!(message.contains("macOS Keychain"));
-        assert!(message.contains(KEYCHAIN_SERVICE));
-        assert!(message.contains("profile-uuid"));
-        let err =
-            LlmConfig::load_with_lookup(&path, |_| Some("   ".to_string())).expect_err("blank key");
-        let message = err.to_string();
-        assert!(message.contains("api_key"));
-        assert!(message.contains("macOS Keychain"));
-    }
-
-    #[test]
-    fn inline_api_key_wins_and_missing_account_keeps_original_error() {
+    fn load_with_runtime_api_key_overrides_inline_and_blank_falls_back() {
         let dir = tempfile::tempdir().expect("tempdir");
         let inline_path = dir.path().join("inline.toml");
         fs::write(
             &inline_path,
-            "enabled = true\nbase_url = \"http://127.0.0.1:8117/v1\"\napi_key = \
-             \"sk-inline\"\nkeychain_account = \"profile-uuid\"\n",
+            "enabled = true\nbase_url = \"http://127.0.0.1:8117/v1\"\napi_key = \"sk-inline\"\n",
         )
         .expect("write");
-        let cfg = LlmConfig::load_with_lookup(&inline_path, |_| Some("sk-wrong".to_string()))
-            .expect("inline load");
+        let cfg = LlmConfig::load_with_runtime_api_key(&inline_path, Some("  sk-runtime\n"))
+            .expect("runtime override");
+        assert_eq!(cfg.api_key, "sk-runtime");
+        let cfg = LlmConfig::load(&inline_path).expect("inline load");
+        assert_eq!(cfg.api_key, "sk-inline");
+        let cfg =
+            LlmConfig::load_with_runtime_api_key(&inline_path, Some("   ")).expect("blank runtime");
         assert_eq!(cfg.api_key, "sk-inline");
 
         let empty_path = dir.path().join("empty.toml");
@@ -2258,118 +2037,8 @@ mod tests {
             "enabled = true\nbase_url = \"http://127.0.0.1:8117/v1\"\n",
         )
         .expect("write");
-        let err = LlmConfig::load_with_lookup(&empty_path, |_| Some("sk-ignored".to_string()))
-            .expect_err("empty key without account");
+        let err = LlmConfig::load(&empty_path).expect_err("empty key");
         assert!(err.to_string().contains("api_key"));
-    }
-
-    #[test]
-    fn load_with_runtime_api_key_overrides_inline_and_falls_back() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let inline_path = dir.path().join("inline.toml");
-        fs::write(
-            &inline_path,
-            "enabled = true\nbase_url = \"http://127.0.0.1:8117/v1\"\napi_key = \
-             \"sk-inline\"\nkeychain_account = \"profile-uuid\"\n",
-        )
-        .expect("write");
-        let cfg = LlmConfig::load_with_runtime_api_key_and_lookup(
-            &inline_path,
-            Some("  sk-runtime\n"),
-            |_| panic!("runtime override must skip lookup"),
-        )
-        .expect("runtime override");
-        assert_eq!(cfg.api_key, "sk-runtime");
-        let cfg = LlmConfig::load_with_runtime_api_key_and_lookup(&inline_path, None, |_| {
-            panic!("inline key must skip lookup")
-        })
-        .expect("inline fallback");
-        assert_eq!(cfg.api_key, "sk-inline");
-        let cfg =
-            LlmConfig::load_with_runtime_api_key_and_lookup(&inline_path, Some("   "), |_| {
-                Some("sk-wrong".to_string())
-            })
-            .expect("blank runtime falls back to inline");
-        assert_eq!(cfg.api_key, "sk-inline");
-
-        let keychain_path = dir.path().join("keychain.toml");
-        fs::write(
-            &keychain_path,
-            "enabled = true\nbase_url = \"http://127.0.0.1:8117/v1\"\napi_key = \
-             \"\"\nkeychain_account = \"profile-uuid\"\n",
-        )
-        .expect("write");
-        let cfg = LlmConfig::load_with_runtime_api_key_and_lookup(
-            &keychain_path,
-            Some("sk-runtime"),
-            |_| panic!("runtime override must skip keychain lookup"),
-        )
-        .expect("runtime override without inline key");
-        assert_eq!(cfg.api_key, "sk-runtime");
-        let cfg =
-            LlmConfig::load_with_runtime_api_key_and_lookup(&keychain_path, None, |account| {
-                assert_eq!(account, "profile-uuid");
-                Some("sk-keychain".to_string())
-            })
-            .expect("keychain fallback");
-        assert_eq!(cfg.api_key, "sk-keychain");
-        let cfg =
-            LlmConfig::load_with_runtime_api_key_and_lookup(&keychain_path, Some(""), |account| {
-                assert_eq!(account, "profile-uuid");
-                Some("sk-keychain".to_string())
-            })
-            .expect("empty runtime falls back to keychain");
-        assert_eq!(cfg.api_key, "sk-keychain");
-    }
-
-    #[test]
-    fn security_stdout_parsing_trims_and_handles_empty_or_failure() {
-        assert_eq!(
-            parse_security_output(true, b"  sk-secret\n"),
-            Some("sk-secret".to_string())
-        );
-        assert_eq!(parse_security_output(true, b" \n\t "), None);
-        assert_eq!(parse_security_output(true, b""), None);
-        assert_eq!(parse_security_output(false, b"sk-secret\n"), None);
-        assert_eq!(lookup_keychain_secret(""), None);
-        assert_eq!(lookup_keychain_secret("   "), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn command_output_with_timeout_handles_success_and_timeout() {
-        let normal = command_output_with_timeout(
-            "/bin/sh",
-            &["-c", "printf '  sk-command\\n'"],
-            Duration::from_secs(1),
-            Duration::from_millis(10),
-        )
-        .expect("normal command output");
-        assert!(normal.0);
-        assert_eq!(
-            parse_security_output(normal.0, &normal.1),
-            Some("sk-command".to_string())
-        );
-
-        let failed = command_output_with_timeout(
-            "/bin/sh",
-            &["-c", "printf 'sk-failed\\n'; exit 7"],
-            Duration::from_secs(1),
-            Duration::from_millis(10),
-        )
-        .expect("failing command still exits");
-        assert!(!failed.0);
-        assert_eq!(parse_security_output(failed.0, &failed.1), None);
-
-        let started = Instant::now();
-        let timed_out = command_output_with_timeout(
-            "/bin/sh",
-            &["-c", "exec sleep 5"],
-            Duration::from_millis(120),
-            Duration::from_millis(10),
-        );
-        assert!(timed_out.is_none());
-        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

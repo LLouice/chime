@@ -2,6 +2,19 @@
 
 本文件记录 Chime 自研分支的变更；上游变更见官方 README/Releases。版本遵循 SemVer 组合规则：`<官方基础版本>-our.<自研内部版本>`，自研内部版本从 `0.1` 开始递增（`0.2`、`0.3`……）。
 
+## [0.44.0-our.0.3] - 2026-12-25
+
+### Changed
+
+- **彻底移除 LLM API Key 的 macOS Keychain 依赖**：删除 Rust `KEYCHAIN_SERVICE` / `lookup_keychain_secret` / `keychain_account` 与 `/usr/bin/security` 子进程调用；删除 Swift `SecurityKeychainBackend` / `LLMKeychainStore` / `LLMKeychainReadResult` 及所有 `SecItem*` 访问。
+- `llm.toml` 直接保存 active 方案的 inline `api_key`（0600）；`llm_profiles.json`（0600）在每个 `LLMProviderProfile` 中保存各自 `api_key`；设置页保存/切换/复制/删除方案只读写这两个文件，启动与输入不再触发任何 Keychain 访问。
+- 兼容旧数据：没有 `api_key` 的旧 `llm_profiles.json` 会自动采纳 `llm.toml` 中的 inline key 并回写；Rust 忽略旧 `keychain_account` 字段。
+- 版本号 `0.44.0-our.0.3`；`CFBundleVersion` `8303`。
+
+### Known Issues
+
+- 当前 Karabiner profile 将物理 Caps Lock 映射为 RightCmd+RightOpt；Chime `english_toggle_key="caps_lock"` 需调整 Karabiner 映射或改用其他切换键（当前用户配置为 `both_shift`）。
+
 ## [0.44.0-our.0.2] - 2026-12-25
 
 ### Fixed

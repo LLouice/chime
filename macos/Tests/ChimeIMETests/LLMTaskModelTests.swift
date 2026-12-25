@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+
 @testable import ChimeIME
 
 final class LLMTaskModelTests: XCTestCase {
@@ -82,27 +83,27 @@ final class LLMTaskModelTests: XCTestCase {
 
     func testConfigResponseDecoding() throws {
         let json = """
-        {
-          "ok": true,
-          "text": "",
-          "error": null,
-          "config": {
-            "enabled": true,
-            "base_url": "http://127.0.0.1:8117/v1",
-            "api_key": "sk-unit-test",
-            "model": "group/deepseek-flash-a100",
-            "temperature": 0.3,
-            "max_tokens": 512,
-            "timeout_ms": 15000,
-            "streaming": false,
-            "action_hotkey": "option_space",
-            "auto_pinyin": false,
-            "auto_pinyin_delay_ms": 450,
-            "auto_pinyin_min_chars": 8,
-            "keychain_account": "profile-abc"
-          }
-        }
-        """
+            {
+              "ok": true,
+              "text": "",
+              "error": null,
+              "config": {
+                "enabled": true,
+                "base_url": "http://127.0.0.1:8117/v1",
+                "api_key": "sk-unit-test",
+                "model": "group/deepseek-flash-a100",
+                "temperature": 0.3,
+                "max_tokens": 512,
+                "timeout_ms": 15000,
+                "streaming": false,
+                "action_hotkey": "option_space",
+                "auto_pinyin": false,
+                "auto_pinyin_delay_ms": 450,
+                "auto_pinyin_min_chars": 8,
+                "keychain_account": "profile-abc"
+              }
+            }
+            """
         let response = try XCTUnwrap(LLMConfigCodec.decodeConfigResponse(json))
         XCTAssertTrue(response.ok)
         XCTAssertNil(response.errorMessage)
@@ -119,7 +120,6 @@ final class LLMTaskModelTests: XCTestCase {
         XCTAssertFalse(config.auto_pinyin)
         XCTAssertEqual(config.auto_pinyin_delay_ms, 450)
         XCTAssertEqual(config.auto_pinyin_min_chars, 8)
-        XCTAssertEqual(config.keychain_account, "profile-abc")
 
         let failed = try XCTUnwrap(
             LLMConfigCodec.decodeConfigResponse(
@@ -149,7 +149,6 @@ final class LLMTaskModelTests: XCTestCase {
         XCTAssertTrue(config.auto_pinyin)
         XCTAssertEqual(config.auto_pinyin_delay_ms, 300)
         XCTAssertEqual(config.auto_pinyin_min_chars, 6)
-        XCTAssertEqual(config.keychain_account, "")
     }
 
     func testConfigEncodingRoundTripPreservesAllFields() throws {
@@ -165,8 +164,7 @@ final class LLMTaskModelTests: XCTestCase {
             action_hotkey: "control_return",
             auto_pinyin: false,
             auto_pinyin_delay_ms: 600,
-            auto_pinyin_min_chars: 12,
-            keychain_account: "profile-account-123"
+            auto_pinyin_min_chars: 12
         )
         let json = try XCTUnwrap(LLMConfigCodec.encodeConfig(config))
         let object = try XCTUnwrap(
@@ -177,7 +175,7 @@ final class LLMTaskModelTests: XCTestCase {
             Set([
                 "enabled", "base_url", "api_key", "model", "temperature", "max_tokens",
                 "timeout_ms", "streaming", "action_hotkey", "auto_pinyin",
-                "auto_pinyin_delay_ms", "auto_pinyin_min_chars", "keychain_account"
+                "auto_pinyin_delay_ms", "auto_pinyin_min_chars",
             ])
         )
 

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import XCTest
+
 @testable import ChimeIME
 
 private final class LLMTestEventCollector: @unchecked Sendable {
@@ -287,8 +288,7 @@ final class LLMStreamStateTests: XCTestCase {
             fetchConfig: { service.fetch() },
             persistConfig: { service.persist($0) },
             runConnectionTest: { service.test() },
-            profilesFileURL: ctx.fileURL,
-            keychain: ctx.keychain
+            profilesFileURL: ctx.fileURL
         )
         XCTAssertFalse(store.isLoaded)
         store.ensureLoaded()
@@ -317,8 +317,7 @@ final class LLMStreamStateTests: XCTestCase {
             fetchConfig: { service.fetch() },
             persistConfig: { service.persist($0) },
             runConnectionTest: { service.test() },
-            profilesFileURL: ctx.fileURL,
-            keychain: ctx.keychain
+            profilesFileURL: ctx.fileURL
         )
 
         store.ensureLoaded()
@@ -346,7 +345,6 @@ final class LLMStreamStateTests: XCTestCase {
         var draft = LLMConfigDTO.default
         draft.enabled = true
         draft.api_key = "sk-test"
-        draft.keychain_account = "test-profile-id"
         draft.action_hotkey = "option_space"
         draft.auto_pinyin_delay_ms = 450
         draft.auto_pinyin_min_chars = 8
@@ -358,8 +356,7 @@ final class LLMStreamStateTests: XCTestCase {
             fetchConfig: { service.fetch() },
             persistConfig: { service.persist($0) },
             runConnectionTest: { service.test() },
-            profilesFileURL: ctx.fileURL,
-            keychain: ctx.keychain
+            profilesFileURL: ctx.fileURL
         )
         store.config = draft
         store.saveAndTest()
@@ -380,11 +377,7 @@ final class LLMStreamStateTests: XCTestCase {
 
         let savedJSON = try XCTUnwrap(service.lastSavedJSON)
         let decoded = try JSONDecoder().decode(LLMConfigDTO.self, from: Data(savedJSON.utf8))
-        var expectedSaved = draft
-        expectedSaved.api_key = ""
-        expectedSaved.keychain_account = store.activeProfileID
-        XCTAssertEqual(decoded, expectedSaved)
-        XCTAssertEqual(ctx.backend.value(for: store.activeProfileID), "sk-test")
+        XCTAssertEqual(decoded, draft)
 
         // Editing the draft clears any stale test result.
         var edited = store.config
@@ -419,8 +412,7 @@ final class LLMStreamStateTests: XCTestCase {
             fetchConfig: { service.fetch() },
             persistConfig: { service.persist($0) },
             runConnectionTest: { service.test() },
-            profilesFileURL: ctx.fileURL,
-            keychain: ctx.keychain
+            profilesFileURL: ctx.fileURL
         )
         var draft = LLMConfigDTO.default
         draft.enabled = true
@@ -453,8 +445,7 @@ final class LLMStreamStateTests: XCTestCase {
             fetchConfig: { service.fetch() },
             persistConfig: { service.persist($0) },
             runConnectionTest: { service.test() },
-            profilesFileURL: ctx.fileURL,
-            keychain: ctx.keychain
+            profilesFileURL: ctx.fileURL
         )
         var draft = LLMConfigDTO.default
         draft.enabled = true
@@ -522,7 +513,8 @@ final class LLMStreamStateTests: XCTestCase {
         var state = LLMRewriteAttemptState()
         var attempt = state.beginAttempt()
         XCTAssertEqual(
-            state.receive(final(" 网络错误 ", id: 1, status: LLMStreamEvent.statusError), attempt: attempt),
+            state.receive(
+                final(" 网络错误 ", id: 1, status: LLMStreamEvent.statusError), attempt: attempt),
             .failed(message: "网络错误")
         )
         XCTAssertTrue(state.isTerminal)
@@ -534,13 +526,15 @@ final class LLMStreamStateTests: XCTestCase {
         XCTAssertEqual(state.accumulatedText, "")
         XCTAssertEqual(state.deltaCount, 0)
         XCTAssertEqual(
-            state.receive(final("", id: 2, status: LLMStreamEvent.statusCancelled), attempt: attempt),
+            state.receive(
+                final("", id: 2, status: LLMStreamEvent.statusCancelled), attempt: attempt),
             .cancelled
         )
         XCTAssertTrue(state.isTerminal)
         XCTAssertEqual(state.phase, .cancelled)
         XCTAssertNil(
-            state.receive(final("duplicate", id: 2, status: LLMStreamEvent.statusError), attempt: attempt)
+            state.receive(
+                final("duplicate", id: 2, status: LLMStreamEvent.statusError), attempt: attempt)
         )
 
         attempt = state.beginAttempt()

@@ -1,162 +1,12 @@
 import Darwin
 import Foundation
-import Security
-
-// MARK: - Keychain
-
-public struct LLMKeychainError: Error, LocalizedError, Equatable, Sendable {
-    public let status: Int32
-
-    public init(status: Int32) {
-        self.status = status
-    }
-
-    public var errorDescription: String? {
-        let message = SecCopyErrorMessageString(OSStatus(status), nil) as String?
-        if let message {
-            return "Keychain 操作失败：\(message)"
-        }
-        return "Keychain 操作失败（\(status)）"
-    }
-}
-
-public protocol LLMKeychainBackend: Sendable {
-    func set(_ value: String, service: String, account: String) throws
-    func get(service: String, account: String) throws -> String?
-    func delete(service: String, account: String) throws
-}
-
-/// Security.framework generic-password backend using the frozen Chime service name.
-public struct SecurityKeychainBackend: LLMKeychainBackend, Sendable {
-    public init() {}
-
-    public func set(_ value: String, service: String, account: String) throws {
-        let data = Data(value.utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
-        ]
-        let attributes: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-        ]
-        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if updateStatus == errSecSuccess {
-            return
-        }
-        if updateStatus == errSecItemNotFound {
-            var addQuery = query
-            addQuery[kSecValueData as String] = data
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-            if addStatus == errSecSuccess {
-                return
-            }
-            if addStatus == errSecDuplicateItem {
-                let retryStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-                if retryStatus == errSecSuccess {
-                    return
-                }
-                throw LLMKeychainError(status: retryStatus)
-            }
-            throw LLMKeychainError(status: addStatus)
-        }
-        throw LLMKeychainError(status: updateStatus)
-    }
-
-    public func get(service: String, account: String) throws -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-            // Read-only fallback paths must return promptly when the login keychain is
-            // locked instead of opening SecurityAgent over the host app.
-            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
-        ]
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound {
-            return nil
-        }
-        guard status == errSecSuccess else {
-            throw LLMKeychainError(status: status)
-        }
-        guard let data = result as? Data else {
-            return nil
-        }
-        return String(data: data, encoding: .utf8)
-    }
-
-    public func delete(service: String, account: String) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        if status == errSecSuccess || status == errSecItemNotFound {
-            return
-        }
-        throw LLMKeychainError(status: status)
-    }
-}
-
-public enum LLMKeychainReadResult: Equatable, Sendable {
-    case missing
-    case value(String)
-    case failure(String)
-
-    public var value: String? {
-        if case .value(let value) = self { return value }
-        return nil
-    }
-}
-
-public struct LLMKeychainStore: Sendable {
-    public static let service = "app.tyrchen.inputmethod.Chime.llm"
-
-    public let backend: any LLMKeychainBackend
-
-    public init(backend: any LLMKeychainBackend = SecurityKeychainBackend()) {
-        self.backend = backend
-    }
-
-    public func set(_ value: String, account: String) throws {
-        try backend.set(value, service: Self.service, account: account)
-    }
-
-    public func get(account: String) throws -> String? {
-        try backend.get(service: Self.service, account: account)
-    }
-
-    public func delete(account: String) throws {
-        try backend.delete(service: Self.service, account: account)
-    }
-
-    /// Distinguishes a missing entry from a Keychain read error.
-    public func readResult(account: String) -> LLMKeychainReadResult {
-        do {
-            guard let value = try get(account: account),
-                !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            else {
-                return .missing
-            }
-            return .value(value)
-        } catch {
-            return .failure(error.localizedDescription)
-        }
-    }
-}
 
 // MARK: - Profiles model
 
-/// Connection fields for one provider profile. Global behavior fields (enabled / hotkey /
-/// auto-pinyin) stay on `LLMConfigDTO` and are shared across profiles.
+/// Connection fields + API key for one provider profile. Global behavior fields (enabled /
+/// hotkey / auto-pinyin) stay on `LLMConfigDTO` and are shared across profiles.
+/// API keys are stored in `llm_profiles.json` (0600) and materialized inline into `llm.toml`
+/// (0600); no macOS Keychain is used.
 public struct LLMProviderProfile: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var name: String
@@ -166,6 +16,8 @@ public struct LLMProviderProfile: Codable, Sendable, Equatable, Identifiable {
     public var max_tokens: UInt32
     public var timeout_ms: UInt64
     public var streaming: Bool
+    /// Per-profile API key (plaintext, 0600 profiles file).
+    public var api_key: String
 
     public init(
         id: String = UUID().uuidString,
@@ -175,7 +27,8 @@ public struct LLMProviderProfile: Codable, Sendable, Equatable, Identifiable {
         temperature: Double,
         max_tokens: UInt32,
         timeout_ms: UInt64,
-        streaming: Bool
+        streaming: Bool,
+        api_key: String = ""
     ) {
         self.id = id
         self.name = name
@@ -185,6 +38,7 @@ public struct LLMProviderProfile: Codable, Sendable, Equatable, Identifiable {
         self.max_tokens = max_tokens
         self.timeout_ms = timeout_ms
         self.streaming = streaming
+        self.api_key = api_key
     }
 
     public init(id: String = UUID().uuidString, name: String, config: LLMConfigDTO) {
@@ -196,8 +50,27 @@ public struct LLMProviderProfile: Codable, Sendable, Equatable, Identifiable {
             temperature: config.temperature,
             max_tokens: config.max_tokens,
             timeout_ms: config.timeout_ms,
-            streaming: config.streaming
+            streaming: config.streaming,
+            api_key: config.api_key
         )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, base_url, model, temperature, max_tokens, timeout_ms, streaming, api_key
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.base_url = try c.decode(String.self, forKey: .base_url)
+        self.model = try c.decode(String.self, forKey: .model)
+        self.temperature = try c.decode(Double.self, forKey: .temperature)
+        self.max_tokens = try c.decode(UInt32.self, forKey: .max_tokens)
+        self.timeout_ms = try c.decode(UInt64.self, forKey: .timeout_ms)
+        self.streaming = try c.decode(Bool.self, forKey: .streaming)
+        // Backward compatible with legacy profiles.json files that stored no key.
+        self.api_key = try c.decodeIfPresent(String.self, forKey: .api_key) ?? ""
     }
 
     /// Consistent user-facing display name for empty/missing names.
@@ -218,7 +91,8 @@ public struct LLMProviderProfile: Codable, Sendable, Equatable, Identifiable {
         return displayName
     }
 
-    /// Copies only connection fields onto a config, leaving global fields untouched.
+    /// Copies connection fields and the profile API key onto a config, leaving global fields
+    /// (enabled / hotkey / auto-pinyin) untouched.
     public func applying(to config: inout LLMConfigDTO) {
         config.base_url = base_url
         config.model = model
@@ -226,6 +100,13 @@ public struct LLMProviderProfile: Codable, Sendable, Equatable, Identifiable {
         config.max_tokens = max_tokens
         config.timeout_ms = timeout_ms
         config.streaming = streaming
+        config.api_key = api_key
+    }
+
+    public func withAPIKey(_ key: String) -> LLMProviderProfile {
+        var copy = self
+        copy.api_key = key
+        return copy
     }
 }
 
@@ -275,7 +156,8 @@ public enum LLMProfilesLoadResult: Equatable, Sendable {
     case failure(String)
 }
 
-/// Persists non-secret provider profiles as `llm_profiles.json` (atomic, 0600).
+/// Persists provider profiles (including per-profile plaintext API keys) as
+/// `llm_profiles.json` (atomic, 0600).
 public final class LLMProfilesStore: @unchecked Sendable {
     public static var defaultFileURL: URL {
         let home =
@@ -287,16 +169,13 @@ public final class LLMProfilesStore: @unchecked Sendable {
     }
 
     public let fileURL: URL
-    public let keychain: LLMKeychainStore
     private let fileManager: FileManager
 
     public init(
         fileURL: URL = LLMProfilesStore.defaultFileURL,
-        keychain: LLMKeychainStore = LLMKeychainStore(),
         fileManager: FileManager = .default
     ) {
         self.fileURL = fileURL
-        self.keychain = keychain
         self.fileManager = fileManager
     }
 
@@ -435,122 +314,76 @@ public struct LLMProfilesBootstrapOutcome: Sendable, Equatable {
 }
 
 public enum LLMProfilesBootstrapper {
-    /// Loads profiles / migrates legacy plaintext `llm.toml` config into Keychain + profiles.
-    ///
-    /// Runs off the main thread. Never logs or returns the API key in error messages.
+    /// Loads profiles and syncs the active profile's connection fields + inline API key into
+    /// `llm.toml`. Plaintext only: no Keychain lookup or SecItem access is performed.
     public static func bootstrap(
         loaded: LLMConfigDTO,
         store: LLMProfilesStore,
         persist: @Sendable (String) -> LLMFfiResponse,
         setRuntimeKey: (@Sendable (String?) -> Void)? = nil
     ) -> LLMProfilesBootstrapOutcome {
-        let loadedAccount = loaded.keychain_account.trimmingCharacters(in: .whitespacesAndNewlines)
-        let loadedKey = loaded.api_key
-        let hasLoadedKey = !loadedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
         let loadResult = store.loadResult()
-        var corruptWarning: String?
+        var warning: String?
         if case .failure(let message) = loadResult {
             if let backup = store.backupCorruptFile() {
-                corruptWarning = "配置方案文件损坏，已备份为 \(backup.lastPathComponent)"
+                warning = "配置方案文件损坏，已备份为 \(backup.lastPathComponent)（\(message)）"
             } else {
-                corruptWarning = "配置方案文件损坏：\(message)"
+                warning = "配置方案文件损坏：\(message)"
             }
         }
 
-        // Existing profiles file is the source of truth: apply active connection fields + key,
-        // preserve global fields, and materialize/repair llm.toml when it diverges.
-        if case .document(let doc) = loadResult,
+        // Existing profiles file is the source of truth for connection fields and profile keys.
+        if case .document(var doc) = loadResult,
             let activeIndex = doc.profiles.firstIndex(where: { $0.id == doc.active_profile_id })
                 ?? doc.profiles.indices.first
         {
-            let active = doc.profiles[activeIndex]
+            var active = doc.profiles[activeIndex]
             var config = loaded
             active.applying(to: &config)
 
-            var warning: String?
-            let loadedMatchesActiveAccount = loadedAccount.isEmpty || loadedAccount == active.id
-            let plaintextFallbackKey: String? =
-                (loadedMatchesActiveAccount && hasLoadedKey)
-                ? loadedKey
-                : nil
-
-            // When `llm.toml` already carries an inline key for the active profile, use it
-            // directly and skip SecItemCopyMatching: a locked/ad-hoc-signed Keychain item would
-            // otherwise pop SecurityAgent on every launch/build. Keychain lookup remains the
-            // fallback for the legacy empty-api_key mode.
-            let usePlaintextKey =
-                !loadedAccount.isEmpty && loadedAccount == active.id && hasLoadedKey
-            let activeKeyResult: LLMKeychainReadResult =
-                usePlaintextKey
-                ? .value(loadedKey)
-                : store.keychain.readResult(account: active.id)
-            let activeKey: String?
-            switch activeKeyResult {
-            case .value(let value):
-                activeKey = value
-            case .missing:
-                activeKey = nil
-            case .failure:
-                activeKey = nil
-                warning = "读取 Keychain 失败：已使用 llm.toml 回退"
+            let loadedKeyTrimmed = loaded.api_key.trimmingCharacters(in: .whitespacesAndNewlines)
+            let originalActiveKey = active.api_key
+            let activeKeyTrimmed = active.api_key.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedKey = activeKeyTrimmed.isEmpty ? loaded.api_key : active.api_key
+            config.api_key = resolvedKey
+            let profilesChanged = originalActiveKey != resolvedKey
+            if profilesChanged {
+                active.api_key = resolvedKey
+                doc.profiles[activeIndex] = active
             }
 
-            let resolvedKey = activeKey ?? plaintextFallbackKey ?? ""
-            var keychainReady = activeKey != nil && !usePlaintextKey
+            let fieldsMatch = Self.connectionFieldsMatch(active, config: loaded)
+            let keyMatches =
+                loadedKeyTrimmed
+                == resolvedKey.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            let consistent = fieldsMatch && keyMatches && !profilesChanged
             var migrated = false
 
-            if activeKey == nil, case .missing = activeKeyResult,
-                let fallback = plaintextFallbackKey
-            {
+            if profilesChanged {
                 do {
-                    try store.keychain.set(fallback, account: active.id)
-                    keychainReady = true
+                    try store.save(doc)
                     migrated = true
                 } catch {
+                    warning = Self.mergeWarning(warning, "保存配置方案失败：\(error.localizedDescription)")
+                }
+            }
+
+            if !consistent, let json = LLMConfigCodec.encodeConfig(config) {
+                setRuntimeKey?(
+                    resolvedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? nil : resolvedKey)
+                let response = persist(json)
+                if response.ok {
+                    migrated = true
+                } else {
                     warning = Self.mergeWarning(
                         warning,
-                        "API Key 写入 Keychain 失败：已保留 llm.toml 明文回退"
+                        response.errorMessage ?? "同步 llm.toml 失败"
                     )
                 }
             }
-
             config.api_key = resolvedKey
-            config.keychain_account = active.id
-
-            let loadedKeyTrimmed = loadedKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            let fieldsMatch = Self.connectionFieldsMatch(active, config: loaded)
-            let accountMatches = loadedAccount == active.id
-            let keyFileConsistent: Bool
-            if let activeKey, activeKey == resolvedKey {
-                keyFileConsistent = loadedKeyTrimmed.isEmpty || loadedKey == activeKey
-            } else {
-                keyFileConsistent = false
-            }
-            let consistent = fieldsMatch && accountMatches && keyFileConsistent && !migrated
-
-            if !consistent, keychainReady,
-                !resolvedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            {
-                var materialized = config
-                materialized.api_key = ""
-                materialized.keychain_account = active.id
-                if let json = LLMConfigCodec.encodeConfig(materialized) {
-                    setRuntimeKey?(resolvedKey)
-                    let response = persist(json)
-                    if response.ok {
-                        migrated = true
-                    } else {
-                        warning = Self.mergeWarning(
-                            warning,
-                            response.errorMessage ?? "同步 llm.toml 失败"
-                        )
-                    }
-                } else {
-                    warning = Self.mergeWarning(warning, "无法编码 AI 配置")
-                }
-            }
-
             return LLMProfilesBootstrapOutcome(
                 config: config,
                 profiles: doc.profiles,
@@ -561,43 +394,23 @@ public enum LLMProfilesBootstrapper {
             )
         }
 
-        // First run / missing or corrupt profiles file: create the default profile.
-        let accountID = loadedAccount.isEmpty ? UUID().uuidString : loadedAccount
-        var resolvedKey = hasLoadedKey ? loadedKey : ""
-        var warning = corruptWarning
-        if resolvedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            switch store.keychain.readResult(account: accountID) {
-            case .value(let stored):
-                resolvedKey = stored
-            case .missing:
-                break
-            case .failure:
-                warning = Self.mergeWarning(warning, "读取 Keychain 失败：已保留 llm.toml 明文回退")
-            }
-        }
-
-        let name = "默认配置"
-        let profile = LLMProviderProfile(id: accountID, name: name, config: loaded)
-        let profiles = [profile]
-        let document = LLMProfilesDocument(active_profile_id: accountID, profiles: profiles)
-
+        // First run / missing or corrupt profiles file: create a profile from llm.toml. The
+        // inline api_key stays in both files (0600); no Keychain migration is needed.
+        let accountID = UUID().uuidString
+        let profile = LLMProviderProfile(
+            id: accountID,
+            name: "默认配置",
+            base_url: loaded.base_url,
+            model: loaded.model,
+            temperature: loaded.temperature,
+            max_tokens: loaded.max_tokens,
+            timeout_ms: loaded.timeout_ms,
+            streaming: loaded.streaming,
+            api_key: loaded.api_key
+        )
+        let document = LLMProfilesDocument(active_profile_id: accountID, profiles: [profile])
         var config = loaded
-        config.keychain_account = accountID
-        config.api_key = resolvedKey
-
-        var keychainReady = false
-        if !resolvedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            do {
-                try store.keychain.set(resolvedKey, account: accountID)
-                keychainReady = true
-            } catch {
-                warning = Self.mergeWarning(
-                    warning,
-                    "API Key 写入 Keychain 失败：已保留 llm.toml 明文回退"
-                )
-            }
-        }
-
+        config.api_key = loaded.api_key
         var profilesSaved = false
         do {
             try store.save(document)
@@ -605,40 +418,17 @@ public enum LLMProfilesBootstrapper {
         } catch {
             warning = Self.mergeWarning(warning, "保存配置方案失败：\(error.localizedDescription)")
         }
-
-        // Materialize llm.toml with empty api_key + keychain_account only once the key is safely
-        // in Keychain and the profiles file exists; FFI validates using the Keychain secret.
-        var didMigrateKey = false
-        if keychainReady, profilesSaved {
-            var materialized = config
-            materialized.api_key = ""
-            materialized.keychain_account = accountID
-            if let json = LLMConfigCodec.encodeConfig(materialized) {
-                setRuntimeKey?(resolvedKey)
-                let response = persist(json)
-                if !response.ok {
-                    warning = Self.mergeWarning(
-                        warning,
-                        response.errorMessage ?? "迁移 llm.toml 失败"
-                    )
-                } else {
-                    didMigrateKey = true
-                }
-            } else {
-                warning = Self.mergeWarning(warning, "无法编码 AI 配置")
-            }
+        if profilesSaved, !loaded.api_key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            setRuntimeKey?(loaded.api_key)
         }
-
-        // Memory always keeps the resolved key for the form; llm.toml holds the empty-key copy.
-        config.api_key = resolvedKey
-        config.keychain_account = accountID
+        let hasKey = !loaded.api_key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return LLMProfilesBootstrapOutcome(
             config: config,
-            profiles: profiles,
+            profiles: [profile],
             activeProfileID: accountID,
-            activeProfileName: name,
+            activeProfileName: "默认配置",
             warning: warning,
-            migrated: didMigrateKey
+            migrated: profilesSaved && hasKey
         )
     }
 
@@ -656,7 +446,6 @@ public enum LLMProfilesBootstrapper {
 
     private static func mergeWarning(_ existing: String?, _ new: String) -> String {
         guard let existing, !existing.isEmpty else { return new }
-        if existing.contains(new) { return existing }
         return "\(existing)；\(new)"
     }
 }

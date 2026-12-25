@@ -1,5 +1,5 @@
-import AppKit
 import AVFoundation
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -42,7 +42,8 @@ public final class ChimeSettingsWindowController {
     @discardableResult
     public func presentImportOpenPanel() -> (fileName: String, count: Int64)? {
         let panel = NSOpenPanel()
-        panel.title = "导入词库 (.scel / .bdict / .dict.yaml / .tsv / .txt / .chimesync) 或扩展卡带 (.imepack / .zip)"
+        panel.title =
+            "导入词库 (.scel / .bdict / .dict.yaml / .tsv / .txt / .chimesync) 或扩展卡带 (.imepack / .zip)"
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
@@ -57,10 +58,11 @@ public final class ChimeSettingsWindowController {
     /// Creates (if absent) and opens `~/Library/Application Support/Chime/variants.tsv` in the
     /// default text editor so users can add, override, or disable variant normalization rules.
     public func openCustomVariantsTable() -> URL? {
-        guard let appSupport = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
-            .first?
-            .appendingPathComponent("Chime", isDirectory: true)
+        guard
+            let appSupport = FileManager.default
+                .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+                .first?
+                .appendingPathComponent("Chime", isDirectory: true)
         else {
             return nil
         }
@@ -68,13 +70,13 @@ public final class ChimeSettingsWindowController {
         let fileURL = appSupport.appendingPathComponent("variants.tsv")
         if !FileManager.default.fileExists(atPath: fileURL.path) {
             let template = """
-            # Chime 自定义异形词规范表（UTF-8，每行一条：非规范词<Tab>规范词）
-            # 修改保存后，在偏好设置点击「热重载配置与模型」立即生效。
-            # 如需禁用某条内置规则，将词映射到自身即可，例如：
-            # 部份\t部份
-            # 如需新增个人规范规则，例如：
-            # 登陆系统\t登录系统
-            """
+                # Chime 自定义异形词规范表（UTF-8，每行一条：非规范词<Tab>规范词）
+                # 修改保存后，在偏好设置点击「热重载配置与模型」立即生效。
+                # 如需禁用某条内置规则，将词映射到自身即可，例如：
+                # 部份\t部份
+                # 如需新增个人规范规则，例如：
+                # 登陆系统\t登录系统
+                """
             try? template.write(to: fileURL, atomically: true, encoding: .utf8)
         }
         NSWorkspace.shared.open(fileURL)
@@ -119,13 +121,15 @@ struct ChimeSettingsView: View {
     @State private var importStatusMessage: String?
     @State private var importStatusIsError = false
     @State private var memoryReleaseNotice: String?
-    @State private var evolutionStatus: ChimeEvolutionStatusDTO = ChimeEngineBridge.shared.fetchEvolutionStatus()
+    @State private var evolutionStatus: ChimeEvolutionStatusDTO = ChimeEngineBridge.shared
+        .fetchEvolutionStatus()
     @State private var isRunningEvolution = false
     @State private var evolutionMessage: String?
     @State private var diagnosticsCopied = false
     @State private var newConfusionSlip = ""
     @State private var newConfusionCanonical = ""
-    @State private var micStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+    @State private var micStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(
+        for: .audio)
     @ObservedObject private var updater = ChimeUpdateManager.shared
     @ObservedObject private var voiceModels = VoiceModelManager.shared
     @ObservedObject private var cloudSync = CloudSyncManager.shared
@@ -233,7 +237,8 @@ struct ChimeSettingsView: View {
                     Text("仅上屏英文字母，保持中文输入状态").tag("commit_keep_chinese")
                 }
                 Toggle("从其他输入法切回 Chime 时默认恢复中文模式", isOn: $config.reset_to_chinese_on_activate)
-                Toggle("中文模式下大写字母开头直接输入英文（如 Hello、MacBook）", isOn: $config.uppercase_triggers_english)
+                Toggle(
+                    "中文模式下大写字母开头直接输入英文（如 Hello、MacBook）", isOn: $config.uppercase_triggers_english)
                 Toggle("英文拼写自动纠错（支持中文混输与 En 英文模式，按退格键 ⌫ 一键撤回）", isOn: $config.english_auto_correct)
                 Toggle("切换中英文或全半角标点时在光标旁显示状态浮窗（中 / 英）", isOn: $config.show_status_toast)
                 Toggle("英文模式下在菜单栏显示状态图标", isOn: $config.show_menu_bar_en_badge)
@@ -262,7 +267,8 @@ struct ChimeSettingsView: View {
                     }
                     GridRow {
                         Toggle("逗号 / 句号（, / .）翻页（多页时）", isOn: $config.comma_period_paging)
-                        Toggle("分号 / 单引号（; / '）选第 2 / 3 词", isOn: $config.semicolon_apostrophe_select)
+                        Toggle(
+                            "分号 / 单引号（; / '）选第 2 / 3 词", isOn: $config.semicolon_apostrophe_select)
                     }
                 }
             }
@@ -334,16 +340,26 @@ struct ChimeSettingsView: View {
         Form {
             Section("智能排版与标点") {
                 Toggle("中英文与数字前后自动插入半角空格（如：我有 100 个、使用 Rust 开发）", isOn: $config.pangu_spacing)
-                Toggle("中文状态下使用全角标点（自动豁免 3.14 小数点与 12:30 时间冒号，Ctrl+. 快速切换）", isOn: $config.chinese_punctuation)
-                Toggle("日期与时间快捷展开（输入 rq/riqi/date、sj/shijian/time、xq/week 在候选栏直出，绝不抢占首选）", isOn: $config.date_time_shortcuts)
+                Toggle(
+                    "中文状态下使用全角标点（自动豁免 3.14 小数点与 12:30 时间冒号，Ctrl+. 快速切换）",
+                    isOn: $config.chinese_punctuation)
+                Toggle(
+                    "日期与时间快捷展开（输入 rq/riqi/date、sj/shijian/time、xq/week 在候选栏直出，绝不抢占首选）",
+                    isOn: $config.date_time_shortcuts)
                 Toggle("自动规范异形词（如 部份→部分、想像→想象、为甚么→为什么，键盘与语音均生效）", isOn: $config.normalize_variants)
             }
 
             Section("表情与颜文字联想（100% 离线 · 绝不抢占首选）") {
-                Toggle("候选栏联想 Emoji 表情（如：笑哭 → 😂、赞 → 👍，输入 biaoqing 浏览常用表情）", isOn: $config.emoji_suggestions)
-                Toggle("候选栏联想颜文字（如：开心 → ヽ(✿ﾟ▽ﾟ)ノ，输入 yanwenzi 浏览全部）", isOn: $config.kaomoji_suggestions)
-                Toggle("在终端与 IDE 中静默自动联想（手动输入 biaoqing / yanwenzi 仍可呼出）", isOn: $config.suppress_emoji_in_ide)
-                    .disabled(!config.emoji_suggestions && !config.kaomoji_suggestions)
+                Toggle(
+                    "候选栏联想 Emoji 表情（如：笑哭 → 😂、赞 → 👍，输入 biaoqing 浏览常用表情）",
+                    isOn: $config.emoji_suggestions)
+                Toggle(
+                    "候选栏联想颜文字（如：开心 → ヽ(✿ﾟ▽ﾟ)ノ，输入 yanwenzi 浏览全部）", isOn: $config.kaomoji_suggestions)
+                Toggle(
+                    "在终端与 IDE 中静默自动联想（手动输入 biaoqing / yanwenzi 仍可呼出）",
+                    isOn: $config.suppress_emoji_in_ide
+                )
+                .disabled(!config.emoji_suggestions && !config.kaomoji_suggestions)
             }
 
             Section("候选栏外观") {
@@ -355,7 +371,7 @@ struct ChimeSettingsView: View {
                         columns: [
                             GridItem(.flexible(), spacing: 10),
                             GridItem(.flexible(), spacing: 10),
-                            GridItem(.flexible(), spacing: 10)
+                            GridItem(.flexible(), spacing: 10),
                         ],
                         spacing: 10
                     ) {
@@ -375,7 +391,9 @@ struct ChimeSettingsView: View {
                                             .frame(width: 22, height: 22)
                                             .overlay(
                                                 Circle()
-                                                    .stroke(Color(nsColor: palette.borderColor), lineWidth: 1)
+                                                    .stroke(
+                                                        Color(nsColor: palette.borderColor),
+                                                        lineWidth: 1)
                                             )
                                         Circle()
                                             .fill(Color(nsColor: palette.accentColor))
@@ -398,7 +416,8 @@ struct ChimeSettingsView: View {
                                         .fill(
                                             selected
                                                 ? Color(nsColor: palette.accentColor).opacity(0.12)
-                                                : Color(nsColor: .controlBackgroundColor).opacity(0.55)
+                                                : Color(nsColor: .controlBackgroundColor).opacity(
+                                                    0.55)
                                         )
                                 )
                                 .overlay(
@@ -436,17 +455,37 @@ struct ChimeSettingsView: View {
                             ForEach(Array(previewItems.enumerated()), id: \.offset) { idx, word in
                                 HStack(spacing: 3) {
                                     Text("\(idx + 1).")
-                                        .font(.system(size: max(11, round(previewFont * 0.82)), weight: .medium, design: .monospaced))
-                                        .foregroundStyle(Color(nsColor: idx == 0 ? activePalette.selectedIndexText : activePalette.secondaryText))
+                                        .font(
+                                            .system(
+                                                size: max(11, round(previewFont * 0.82)),
+                                                weight: .medium, design: .monospaced)
+                                        )
+                                        .foregroundStyle(
+                                            Color(
+                                                nsColor: idx == 0
+                                                    ? activePalette.selectedIndexText
+                                                    : activePalette.secondaryText))
                                     Text(word)
-                                        .font(.system(size: previewFont, weight: idx == 0 ? .semibold : .regular))
-                                        .foregroundStyle(Color(nsColor: idx == 0 ? activePalette.selectedPrimaryText : activePalette.primaryText))
+                                        .font(
+                                            .system(
+                                                size: previewFont,
+                                                weight: idx == 0 ? .semibold : .regular)
+                                        )
+                                        .foregroundStyle(
+                                            Color(
+                                                nsColor: idx == 0
+                                                    ? activePalette.selectedPrimaryText
+                                                    : activePalette.primaryText))
                                 }
                                 .padding(.horizontal, previewCellInset)
                                 .padding(.vertical, 4)
                                 .background(
                                     RoundedRectangle(cornerRadius: previewCellRadius)
-                                        .fill(Color(nsColor: idx == 0 ? activePalette.selectedBackground : activePalette.normalBackground))
+                                        .fill(
+                                            Color(
+                                                nsColor: idx == 0
+                                                    ? activePalette.selectedBackground
+                                                    : activePalette.normalBackground))
                                 )
                             }
                         }
@@ -488,8 +527,11 @@ struct ChimeSettingsView: View {
                     Text("特大屏 (36 pt)").tag(36)
                     Text("超巨幕 (40 pt)").tag(40)
                     Text("极大 (48 pt)").tag(48)
-                    if ![14, 15, 17, 19, 22, 24, 28, 32, 36, 40, 48].contains(config.candidate_font_size) {
-                        Text("自定义 (\(config.candidate_font_size) pt)").tag(config.candidate_font_size)
+                    if ![14, 15, 17, 19, 22, 24, 28, 32, 36, 40, 48].contains(
+                        config.candidate_font_size)
+                    {
+                        Text("自定义 (\(config.candidate_font_size) pt)").tag(
+                            config.candidate_font_size)
                     }
                 }
                 Stepper(
@@ -582,9 +624,11 @@ struct ChimeSettingsView: View {
                     if let baseUpd = updater.availableBaseModelUpdate {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                Text("发现新版基础神经模型 v\(baseUpd.effectiveBaseModelVersion)（独立热更新，无需重装应用）")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
+                                Text(
+                                    "发现新版基础神经模型 v\(baseUpd.effectiveBaseModelVersion)（独立热更新，无需重装应用）"
+                                )
+                                .font(.caption)
+                                .foregroundStyle(.orange)
                                 Spacer()
                                 if updater.isUpdatingBaseModel {
                                     if updater.downloadFraction == nil {
@@ -682,9 +726,11 @@ struct ChimeSettingsView: View {
                         .disabled(llmSettings.isBusy)
                 }
 
-                Text("当前方案：\(llmSettings.activeProfileDisplayName) · 共 \(llmSettings.profiles.count) 个方案")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text(
+                    "当前方案：\(llmSettings.activeProfileDisplayName) · 共 \(llmSettings.profiles.count) 个方案"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
                 Toggle(
                     "启用远程 AI（选中文本润色 / 翻译 / 摘要 / 整句拼音转换）",
@@ -708,7 +754,7 @@ struct ChimeSettingsView: View {
                     SecureField("sk-…", text: $llmSettings.config.api_key)
                         .textFieldStyle(.roundedBorder)
                         .disabled(llmSettings.isBusy)
-                        .help("优先保存到 macOS Keychain（service app.tyrchen.inputmethod.Chime.llm）；迁移失败时保留 llm.toml 明文回退并提示")
+                        .help("明文保存在 llm.toml 与 llm_profiles.json（均为 0600，不使用 macOS Keychain）")
                 }
 
                 LabeledContent("Temperature") {
@@ -751,17 +797,21 @@ struct ChimeSettingsView: View {
                     .disabled(llmSettings.isBusy)
 
                 LabeledContent("自动拼音延迟 (ms)") {
-                    TextField("300", value: $llmSettings.config.auto_pinyin_delay_ms, format: .number)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 120)
+                    TextField(
+                        "300", value: $llmSettings.config.auto_pinyin_delay_ms, format: .number
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 120)
                 }
                 .disabled(llmSettings.isBusy || !llmSettings.config.auto_pinyin)
 
                 LabeledContent("自动拼音最少全拼字母数") {
-                    TextField("6", value: $llmSettings.config.auto_pinyin_min_chars, format: .number)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 120)
-                        .help("按还原后的全拼字母数计算（双拼同样按全拼计）；至少 2 个音节才触发")
+                    TextField(
+                        "6", value: $llmSettings.config.auto_pinyin_min_chars, format: .number
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 120)
+                    .help("按还原后的全拼字母数计算（双拼同样按全拼计）；至少 2 个音节才触发")
                 }
                 .disabled(llmSettings.isBusy || !llmSettings.config.auto_pinyin)
 
@@ -793,9 +843,11 @@ struct ChimeSettingsView: View {
                     Spacer()
                 }
 
-                Text("API Key 优先保存在 macOS Keychain（service app.tyrchen.inputmethod.Chime.llm）；迁移失败时保留 llm.toml 明文回退并提示。llm.toml 仅保存 active 非敏感配置 + keychain_account；配置方案保存于 ~/Library/Application Support/Chime/llm_profiles.json（权限 0600，不含 API Key）。不修改 Chime 原生 config.toml。「保存并测试连接」会先校验并保存当前草稿（含 Keychain/方案），保存成功后自动发送一条短润色请求测试连接；编辑、保存或重新载入会清空上次测试结果；「重新载入」会从配置方案文件与 llm.toml 同步当前方案并回写一致的 llm.toml。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text(
+                    "API Key 明文保存在 llm.toml（当前方案，权限 0600）与 llm_profiles.json（各配置方案，权限 0600），不再使用 macOS Keychain。配置方案位于 ~/Library/Application Support/Chime/llm_profiles.json。不修改 Chime 原生 config.toml。「保存并测试连接」会先校验并保存当前草稿（含方案与 API Key），保存成功后自动发送一条短润色请求测试连接；编辑、保存或重新载入会清空上次测试结果；「重新载入」会从配置方案文件与 llm.toml 同步当前方案并回写一致的 llm.toml。"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
                 if let msg = llmSettings.statusMessage {
                     Text(msg)
@@ -832,7 +884,9 @@ struct ChimeSettingsView: View {
 
                 HStack(spacing: 10) {
                     Button("选择本地模型目录…") {
-                        if let chosen = ChimeSettingsWindowController.shared.presentTier2ModelFolderPanel() {
+                        if let chosen = ChimeSettingsWindowController.shared
+                            .presentTier2ModelFolderPanel()
+                        {
                             config.tier2_model_dir = chosen
                             config.tier2_enabled = true
                         }
@@ -859,9 +913,11 @@ struct ChimeSettingsView: View {
                     Text("偏重 Tier-2 (0.85)").tag(0.85)
                 }
 
-                Text("推荐使用 14B 蒸馏 BI-16L 4-bit (~481 MB，盲测 94.36%，p50 零额外开销)；也兼容 Qwen3-1.7B/4B-Base 4-bit。仅在 Tier-1 前两名分差低于阈值时触发，5 分钟空闲自动卸载释放内存。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text(
+                    "推荐使用 14B 蒸馏 BI-16L 4-bit (~481 MB，盲测 94.36%，p50 零额外开销)；也兼容 Qwen3-1.7B/4B-Base 4-bit。仅在 Tier-1 前两名分差低于阈值时触发，5 分钟空闲自动卸载释放内存。"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
 
             Section("神经灰字 Tab 联想与智能标点（离线 Metal · 异步零阻塞）") {
@@ -876,11 +932,12 @@ struct ChimeSettingsView: View {
                 ForEach(OfficialPackCatalogItem.catalog) { item in
                     let installed = status?.pack_details?.first(where: { $0.id == item.id })
                     let remoteVer = updater.latestManifest?.effectivePacksVersion
-                    let hasPackUpdate = if let inst = installed, let rVer = remoteVer {
-                        ChimeUpdateManager.isVersionNewer(rVer, than: inst.version)
-                    } else {
-                        false
-                    }
+                    let hasPackUpdate =
+                        if let inst = installed, let rVer = remoteVer {
+                            ChimeUpdateManager.isVersionNewer(rVer, than: inst.version)
+                        } else {
+                            false
+                        }
 
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(alignment: .center, spacing: 8) {
@@ -952,9 +1009,13 @@ struct ChimeSettingsView: View {
                             Text("最近进化：\(latest.day_key)")
                                 .font(.subheadline.weight(.medium))
                             Spacer()
-                            Text(latest.promoted ? "已生效 · 金丝雀 \(latest.canary_score)" : "已拦截 · \(latest.canary_score)")
-                                .font(.caption)
-                                .foregroundStyle(latest.promoted ? .green : .orange)
+                            Text(
+                                latest.promoted
+                                    ? "已生效 · 金丝雀 \(latest.canary_score)"
+                                    : "已拦截 · \(latest.canary_score)"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(latest.promoted ? .green : .orange)
                         }
                         ForEach(latest.highlights, id: \.self) { line in
                             Text("• \(line)")
@@ -987,7 +1048,8 @@ struct ChimeSettingsView: View {
                             status = ChimeEngineBridge.shared.getStatus()
                             isRunningEvolution = false
                             if let rep {
-                                evolutionMessage = rep.promoted
+                                evolutionMessage =
+                                    rep.promoted
                                     ? "已完成进化（金丝雀 \(rep.canary_score)，新增混淆 \(rep.confusion_added) 条）。"
                                     : (rep.rejection_reason ?? "影子门控未通过，已保留稳定快照。")
                             }
@@ -1026,7 +1088,8 @@ struct ChimeSettingsView: View {
                         .textFieldStyle(.roundedBorder)
                     Button("添加映射") {
                         let slip = newConfusionSlip.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let canon = newConfusionCanonical.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let canon = newConfusionCanonical.trimmingCharacters(
+                            in: .whitespacesAndNewlines)
                         guard !slip.isEmpty, !canon.isEmpty else { return }
                         _ = ChimeEngineBridge.shared.upsertPersonalConfusion(
                             slip: slip,
@@ -1039,7 +1102,8 @@ struct ChimeSettingsView: View {
                     }
                     .disabled(
                         newConfusionSlip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || newConfusionCanonical.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || newConfusionCanonical.trimmingCharacters(in: .whitespacesAndNewlines)
+                                .isEmpty
                     )
                 }
 
@@ -1050,16 +1114,21 @@ struct ChimeSettingsView: View {
                             .foregroundStyle(.secondary)
                         ForEach(evolutionStatus.confusions.prefix(12)) { entry in
                             HStack(spacing: 8) {
-                                Toggle("", isOn: Binding(
-                                    get: { entry.enabled },
-                                    set: { newVal in
-                                        _ = ChimeEngineBridge.shared.setPersonalConfusionEnabled(
-                                            slip: entry.slip_norm,
-                                            enabled: newVal
-                                        )
-                                        evolutionStatus = ChimeEngineBridge.shared.fetchEvolutionStatus()
-                                    }
-                                ))
+                                Toggle(
+                                    "",
+                                    isOn: Binding(
+                                        get: { entry.enabled },
+                                        set: { newVal in
+                                            _ = ChimeEngineBridge.shared
+                                                .setPersonalConfusionEnabled(
+                                                    slip: entry.slip_norm,
+                                                    enabled: newVal
+                                                )
+                                            evolutionStatus = ChimeEngineBridge.shared
+                                                .fetchEvolutionStatus()
+                                        }
+                                    )
+                                )
                                 .labelsHidden()
                                 .toggleStyle(.switch)
                                 .controlSize(.mini)
@@ -1071,8 +1140,10 @@ struct ChimeSettingsView: View {
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                 Button {
-                                    _ = ChimeEngineBridge.shared.deletePersonalConfusion(slip: entry.slip_norm)
-                                    evolutionStatus = ChimeEngineBridge.shared.fetchEvolutionStatus()
+                                    _ = ChimeEngineBridge.shared.deletePersonalConfusion(
+                                        slip: entry.slip_norm)
+                                    evolutionStatus = ChimeEngineBridge.shared
+                                        .fetchEvolutionStatus()
                                 } label: {
                                     Image(systemName: "trash")
                                         .font(.caption)
@@ -1086,21 +1157,28 @@ struct ChimeSettingsView: View {
             }
 
             Section("本地词库导入与个人数据管理") {
-                Toggle("记录本地打字训练样本（仅存本机 SQLite，供导出 Colab 微调个人 LoRA）", isOn: $config.record_training_samples)
+                Toggle(
+                    "记录本地打字训练样本（仅存本机 SQLite，供导出 Colab 微调个人 LoRA）",
+                    isOn: $config.record_training_samples)
 
                 HStack(spacing: 10) {
                     Button("导入词库或 .imepack…") {
-                        if let result = ChimeSettingsWindowController.shared.presentImportOpenPanel() {
+                        if let result = ChimeSettingsWindowController.shared
+                            .presentImportOpenPanel()
+                        {
                             status = ChimeEngineBridge.shared.getStatus()
                             if result.count > 0 {
                                 importStatusIsError = false
-                                importStatusMessage = "已成功导入「\(result.fileName)」（新增 \(result.count) 条词条/组件），立即生效。"
+                                importStatusMessage =
+                                    "已成功导入「\(result.fileName)」（新增 \(result.count) 条词条/组件），立即生效。"
                             } else if result.count == 0 {
                                 importStatusIsError = true
-                                importStatusMessage = "未能从「\(result.fileName)」解析出词条：支持搜狗 .scel/.txt、百度 .bdict、Rime .dict.yaml、.tsv/.txt（UTF-8/UTF-16/GBK）、.imedict、.chimesync 与 .imepack。"
+                                importStatusMessage =
+                                    "未能从「\(result.fileName)」解析出词条：支持搜狗 .scel/.txt、百度 .bdict、Rime .dict.yaml、.tsv/.txt（UTF-8/UTF-16/GBK）、.imedict、.chimesync 与 .imepack。"
                             } else {
                                 importStatusIsError = true
-                                importStatusMessage = "导入「\(result.fileName)」失败：请检查文件格式是否有效或是否具有读取权限。"
+                                importStatusMessage =
+                                    "导入「\(result.fileName)」失败：请检查文件格式是否有效或是否具有读取权限。"
                             }
                         }
                     }
@@ -1197,11 +1275,15 @@ struct ChimeSettingsView: View {
             Section("按住说话（100% 本地 MLX 离线推理，默认关闭）") {
                 Toggle("启用离线语音输入", isOn: voiceEnabledBinding)
 
-                if config.voice.enabled && !voiceModels.installed && voiceModels.progressMessage == nil {
+                if config.voice.enabled && !voiceModels.installed
+                    && voiceModels.progressMessage == nil
+                {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("尚未下载离线语音模型：下载 \(VoiceModelPack.defaultDisplayName)（\(VoiceModelPack.approxDownloadSizeText)）后即可离线按住说话。")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                        Text(
+                            "尚未下载离线语音模型：下载 \(VoiceModelPack.defaultDisplayName)（\(VoiceModelPack.approxDownloadSizeText)）后即可离线按住说话。"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                         HStack(spacing: 10) {
                             Button("立即下载离线模型（\(VoiceModelPack.approxDownloadSizeText)）") {
                                 voiceModels.downloadOfficialPack()
@@ -1251,8 +1333,12 @@ struct ChimeSettingsView: View {
 
                 Toggle("边说边流式出字（录音时实时预览，松键输出完整标点稿）", isOn: $config.voice.live_preview)
                 Toggle("个人词库与语境偏置（注入本地常用实体与近期上下文，提升专名识别）", isOn: $config.voice.context_biasing)
-                Toggle("无焦点输入框时仍允许语音输入并自动复制到剪贴板（适合远程桌面 / 串流 / 画布应用）", isOn: $config.voice.allow_clipboard_fallback)
-                Toggle("Debug 飞行记录模式（本地留存最近 200 条 WAV 与转写全链路日志，用于打分与微调）", isOn: $config.voice.debug_mode)
+                Toggle(
+                    "无焦点输入框时仍允许语音输入并自动复制到剪贴板（适合远程桌面 / 串流 / 画布应用）",
+                    isOn: $config.voice.allow_clipboard_fallback)
+                Toggle(
+                    "Debug 飞行记录模式（本地留存最近 200 条 WAV 与转写全链路日志，用于打分与微调）",
+                    isOn: $config.voice.debug_mode)
 
                 Toggle("空闲时自动释放模型内存（关闭则常驻内存，随时按下零冷启动延迟）", isOn: $config.voice.auto_unload_idle)
 
@@ -1281,21 +1367,22 @@ struct ChimeSettingsView: View {
                     }
                 }
 
-                let triggerHint: String = switch config.voice.trigger_mode {
-                case "hybrid":
-                    "轻按 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 进入免提录音（再按结束），或长按说话松手即上屏（按 Esc 取消）。"
-                case "toggle":
-                    "轻按 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 开始免提录音，再按一次结束并上屏（按 Esc 取消）。"
-                default:
-                    "按住 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 即可开始说话（按下即预录防吞首字），松开后一次性上屏，按 Esc 取消。"
-                }
+                let triggerHint: String =
+                    switch config.voice.trigger_mode {
+                    case "hybrid":
+                        "轻按 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 进入免提录音（再按结束），或长按说话松手即上屏（按 Esc 取消）。"
+                    case "toggle":
+                        "轻按 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 开始免提录音，再按一次结束并上屏（按 Esc 取消）。"
+                    default:
+                        "按住 \(ChimeVoiceController.hotkeyLabel(config.voice.hotkey)) 即可开始说话（按下即预录防吞首字），松开后一次性上屏，按 Esc 取消。"
+                    }
                 Text(
                     config.voice.auto_unload_idle
                         ? "\(triggerHint)密码框自动熔断不录音；空闲 \(config.voice.idle_unload_minutes) 分钟后自动退出推理子进程并释放统一内存，下次冷加载时 HUD 会提示正在加载。"
                         : "\(triggerHint)密码框自动熔断不录音；当前已开启模型常驻模式（仅首次冷加载或系统睡眠后需重新加载）。"
                 )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
                 if config.voice.hotkey == "fn" {
                     Text("使用 Fn 前，请在「系统设置 › 键盘」中把「按下 🌐 键时」设为「不执行任何操作」，避免与系统听写冲突。")
@@ -1314,10 +1401,12 @@ struct ChimeSettingsView: View {
 
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(selectedVoiceTier == .pro
-                             ? "Chime Voice Pro 1.7B (MLX a4e8d4 · FLEURS 3.76% · ASCEND 中英混说 6.05%)"
-                             : "Qwen3-ASR-0.6B Wave 15 (MLX a4e8d4 · 轻量极速 · ASCEND 中英混说 8.29%)")
-                            .font(.body)
+                        Text(
+                            selectedVoiceTier == .pro
+                                ? "Chime Voice Pro 1.7B (MLX a4e8d4 · FLEURS 3.76% · ASCEND 中英混说 6.05%)"
+                                : "Qwen3-ASR-0.6B Wave 15 (MLX a4e8d4 · 轻量极速 · ASCEND 中英混说 8.29%)"
+                        )
+                        .font(.body)
                         Text("独立复用 Chime 内置 MLX Metal 引擎 · 原生标点 / 数字 ITN / 中英混说 · 音频零上传、零落盘")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -1347,14 +1436,19 @@ struct ChimeSettingsView: View {
                 } else {
                     HStack(spacing: 10) {
                         if voiceModels.installed {
-                            let nextVoiceVer = voiceModels.availableUpdateVersion(manifest: updater.latestManifest)
+                            let nextVoiceVer = voiceModels.availableUpdateVersion(
+                                manifest: updater.latestManifest)
                             let tierMatches = voiceModels.installedTier == selectedVoiceTier
                             let statusSuffix = (nextVoiceVer == nil && tierMatches) ? " · 已是最新" : ""
-                            Text("已安装 \(voiceModels.installedTier.shortName)（v\(voiceModels.installedVersion ?? "0.19.0")\(statusSuffix) · 占用 \(voiceModels.formattedDiskUsage)）")
-                                .foregroundStyle(.green)
+                            Text(
+                                "已安装 \(voiceModels.installedTier.shortName)（v\(voiceModels.installedVersion ?? "0.19.0")\(statusSuffix) · 占用 \(voiceModels.formattedDiskUsage)）"
+                            )
+                            .foregroundStyle(.green)
                             Spacer()
                             if !tierMatches {
-                                Button("切换并下载 \(selectedVoiceTier.shortName)（\(selectedVoiceTier.approxSizeText)）") {
+                                Button(
+                                    "切换并下载 \(selectedVoiceTier.shortName)（\(selectedVoiceTier.approxSizeText)）"
+                                ) {
                                     voiceModels.downloadOfficialPack(tier: selectedVoiceTier)
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -1371,7 +1465,8 @@ struct ChimeSettingsView: View {
                             }
                             .controlSize(.small)
                         } else {
-                            let targetVoiceVer = updater.latestManifest?.effectiveVoiceModelVersion ?? "0.22.0"
+                            let targetVoiceVer =
+                                updater.latestManifest?.effectiveVoiceModelVersion ?? "0.22.0"
                             Text("未安装（本地占用 \(voiceModels.formattedDiskUsage)）")
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -1379,7 +1474,9 @@ struct ChimeSettingsView: View {
                                 presentVoiceModelImportPanel()
                             }
                             .controlSize(.small)
-                            Button("下载 \(selectedVoiceTier.shortName) v\(targetVoiceVer)（\(selectedVoiceTier.approxSizeText)）") {
+                            Button(
+                                "下载 \(selectedVoiceTier.shortName) v\(targetVoiceVer)（\(selectedVoiceTier.approxSizeText)）"
+                            ) {
                                 voiceModels.downloadOfficialPack(tier: selectedVoiceTier)
                             }
                             .buttonStyle(.borderedProminent)
@@ -1393,13 +1490,16 @@ struct ChimeSettingsView: View {
                     .foregroundStyle(.secondary)
 
                 if voiceModels.installed && voiceModels.progressMessage == nil {
-                    let nextTaggerVer = voiceModels.availableEditTaggerUpdate(manifest: updater.latestManifest)
+                    let nextTaggerVer = voiceModels.availableEditTaggerUpdate(
+                        manifest: updater.latestManifest)
                     HStack(spacing: 10) {
                         if voiceModels.editTaggerInstalled {
                             let taggerSuffix = nextTaggerVer == nil ? " · 4 ms 零幻觉 Pass 2" : ""
-                            Text("双向润色引擎：已安装（v\(voiceModels.editTaggerVersion ?? "0.25.0")\(taggerSuffix)）")
-                                .font(.caption)
-                                .foregroundStyle(.green)
+                            Text(
+                                "双向润色引擎：已安装（v\(voiceModels.editTaggerVersion ?? "0.25.0")\(taggerSuffix)）"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.green)
                         } else {
                             Text("双向润色引擎：未安装（安装后 Pass 2 提速 30× 且杜绝幻觉截断）")
                                 .font(.caption)
@@ -1407,7 +1507,10 @@ struct ChimeSettingsView: View {
                         }
                         Spacer()
                         if let nextTaggerVer {
-                            Button(voiceModels.editTaggerInstalled ? "更新润色引擎 v\(nextTaggerVer)" : "下载双向润色引擎（约 70 MB）") {
+                            Button(
+                                voiceModels.editTaggerInstalled
+                                    ? "更新润色引擎 v\(nextTaggerVer)" : "下载双向润色引擎（约 70 MB）"
+                            ) {
                                 voiceModels.downloadOfficialEditTagger()
                             }
                             .buttonStyle(.borderedProminent)
@@ -1417,14 +1520,16 @@ struct ChimeSettingsView: View {
 
                     HStack(spacing: 10) {
                         if voiceModels.personalAdapterInstalled {
-                            let sizeStr = VoiceModelPack.formatByteCount(voiceModels.personalAdapterBytes)
+                            let sizeStr = VoiceModelPack.formatByteCount(
+                                voiceModels.personalAdapterBytes)
                             Text(
                                 voiceModels.personalAdapterEnabled
                                     ? "个人声学 LoRA：已挂载（99_personal，\(sizeStr)，冻结底座零遗忘）"
                                     : "个人声学 LoRA：已停用（\(sizeStr)，可随时重新挂载）"
                             )
                             .font(.caption)
-                            .foregroundStyle(voiceModels.personalAdapterEnabled ? .green : .secondary)
+                            .foregroundStyle(
+                                voiceModels.personalAdapterEnabled ? .green : .secondary)
                         } else if voiceModels.activeExternalAdapterCount > 0 {
                             Text("外部语音适配卡：已挂载 \(voiceModels.activeExternalAdapterCount) 个（冻结底座热插拔）")
                                 .font(.caption)
@@ -1480,7 +1585,10 @@ struct ChimeSettingsView: View {
                         }
                     } else if micStatus != .authorized {
                         Button("打开系统设置") {
-                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                            if let url = URL(
+                                string:
+                                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+                            ) {
                                 NSWorkspace.shared.open(url)
                             }
                         }
@@ -1513,9 +1621,11 @@ struct ChimeSettingsView: View {
                         }
                         Spacer()
                     }
-                    Text("用法：选中文本后按住 Shift + 语音热键（或录音中按 Tab）口述指令，在悬浮窗内按 Enter 原子替换（支持单步 Cmd+Z）、Tab 语音追问、R 原话直出、Esc 取消。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(
+                        "用法：选中文本后按住 Shift + 语音热键（或录音中按 Tab）口述指令，在悬浮窗内按 Enter 原子替换（支持单步 Cmd+Z）、Tab 语音追问、R 原话直出、Esc 取消。"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
             }
         }
@@ -1526,7 +1636,9 @@ struct ChimeSettingsView: View {
             }
             Button("保留模型（仅停用）", role: .cancel) {}
         } message: {
-            Text("清理将删除 ~/Library/Application Support/Chime/voice-models 下的全部语音模型文件并回收全部空间，之后可随时重新下载。")
+            Text(
+                "清理将删除 ~/Library/Application Support/Chime/voice-models 下的全部语音模型文件并回收全部空间，之后可随时重新下载。"
+            )
         }
         .confirmationDialog("清理本地离线语音模型？", isPresented: $confirmRemoveVoiceModel) {
             Button("彻底清理（释放 \(voiceModels.formattedDiskUsage)）", role: .destructive) {
@@ -1539,19 +1651,22 @@ struct ChimeSettingsView: View {
 
     private func presentRewriteModelImportPanel() {
         let panel = NSOpenPanel()
-        panel.title = "选择本地 MLX 4-bit Qwen3-Instruct 改写模型目录（含 config.json / safetensors / tokenizer）"
+        panel.title =
+            "选择本地 MLX 4-bit Qwen3-Instruct 改写模型目录（含 config.json / safetensors / tokenizer）"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK, let url = panel.url {
-            try? rewriteManager.importPackFromLocalDirectory(url, packId: RewriteManager.availablePacks[0].id)
+            try? rewriteManager.importPackFromLocalDirectory(
+                url, packId: RewriteManager.availablePacks[0].id)
         }
     }
 
     private func presentVoiceModelImportPanel() {
         let panel = NSOpenPanel()
-        panel.title = "选择本地离线语音模型目录（含 model.safetensors / voice_config.json / vocab.json / merges.txt）"
+        panel.title =
+            "选择本地离线语音模型目录（含 model.safetensors / voice_config.json / vocab.json / merges.txt）"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
@@ -1576,7 +1691,8 @@ struct ChimeSettingsView: View {
         if panel.runModal() == .OK, let url = panel.url {
             do {
                 try data.write(to: url, options: .atomic)
-                syncStatusMessage = "已导出个人词库（\(String(format: "%.1f KB", Double(data.count) / 1024.0))），可直接 AirDrop 至 iPhone。"
+                syncStatusMessage =
+                    "已导出个人词库（\(String(format: "%.1f KB", Double(data.count) / 1024.0))），可直接 AirDrop 至 iPhone。"
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             } catch {
                 syncStatusMessage = "导出失败：\(error.localizedDescription)"
@@ -1603,7 +1719,8 @@ struct ChimeSettingsView: View {
                 let data = Self.decompressIfGzip(rawData) ?? rawData
                 if let report = ChimeEngineBridge.shared.importUserSyncData(data) {
                     status = ChimeEngineBridge.shared.getStatus()
-                    syncStatusMessage = "同步完成：已合并 \(report.habits_merged) 条个人词、\(report.bigrams_merged) 条连词（当前累计 \(report.total_habits) 条）。"
+                    syncStatusMessage =
+                        "同步完成：已合并 \(report.habits_merged) 条个人词、\(report.bigrams_merged) 条连词（当前累计 \(report.total_habits) 条）。"
                 } else {
                     syncStatusMessage = "导入失败：文件不是有效的 .chimesync 同步包。"
                 }
@@ -1614,7 +1731,9 @@ struct ChimeSettingsView: View {
     }
 
     private static func decompressIfGzip(_ data: Data) -> Data? {
-        guard data.count >= 2, data[data.startIndex] == 0x1F, data[data.index(after: data.startIndex)] == 0x8B else {
+        guard data.count >= 2, data[data.startIndex] == 0x1F,
+            data[data.index(after: data.startIndex)] == 0x8B
+        else {
             return nil
         }
         let proc = Process()
@@ -1650,7 +1769,8 @@ private struct CandidateAppearanceControls: View {
 
     /// 面板圆角的可绘上限：圆弧不能超过面板高度的一半，与宿主同一公式。详见 docs/candidate-corner-geometry.md
     private var panelRadiusCap: Double {
-        let cellHeight = CandidateAppearance.cellHeight(fontSize: CGFloat(config.candidate_font_size))
+        let cellHeight = CandidateAppearance.cellHeight(
+            fontSize: CGFloat(config.candidate_font_size))
         return CandidateAppearance.clampedRadius(
             24,
             height: cellHeight + 2 * CGFloat(config.candidate_padding_v)

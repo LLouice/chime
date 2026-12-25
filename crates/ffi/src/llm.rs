@@ -15,9 +15,7 @@ use std::{
     thread,
 };
 
-use chime_llm::{
-    KEYCHAIN_SERVICE, LlmClient, LlmConfig, LlmError, LlmTask, lookup_keychain_secret,
-};
+use chime_llm::{LlmClient, LlmConfig, LlmError, LlmTask};
 use serde::Serialize;
 
 use crate::{encode_json, ffi_guard};
@@ -327,8 +325,8 @@ fn friendly_error(err: &LlmError, path: &Path) -> String {
     let message = match err {
         LlmError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
             format!(
-                "尚未配置 AI 润色：请创建 {}（参考 docs/llm.toml.example，权限 0600；API key \
-                 可写入 api_key 或使用 macOS Keychain）",
+                "尚未配置 AI 润色：请创建 {}（参考 docs/llm.toml.example，权限 0600，API key 写入 \
+                 api_key）",
                 path.display()
             )
         }
@@ -337,19 +335,9 @@ fn friendly_error(err: &LlmError, path: &Path) -> String {
         LlmError::Config(message) if message.contains("disabled") => {
             "AI 润色未启用：请在 llm.toml 中设置 enabled = true".to_string()
         }
-        LlmError::Config(message)
-            if message.contains("api_key") && message.contains("Keychain") =>
-        {
-            format!(
-                "无法从 macOS Keychain 读取 API key：请检查系统 Keychain 授权及 \
-                 {KEYCHAIN_SERVICE} 对应条目，或在 {} 中填写 api_key 作为回退",
-                path.display()
-            )
-        }
         LlmError::Config(message) if message.contains("api_key") => {
             format!(
-                "尚未配置 API key：请在 {} 中设置 api_key，或确认 macOS Keychain 中存在 \
-                 keychain_account 对应条目",
+                "尚未配置 API key：请在 {} 中设置 api_key（文件权限 0600）",
                 path.display()
             )
         }
@@ -389,36 +377,16 @@ fn redact_secret(redacted: &mut String, secret: &str) {
     }
 }
 
-/// Masks runtime, inline, or Keychain API keys if an error echoed them.
-///
-/// A non-empty runtime override replaces runtime and every inline `api_key` line without probing
-/// Keychain. Keychain lookup only runs when there is no runtime key and no inline `api_key`.
-fn redact_api_key_with(
-    message: &str,
-    path: &Path,
-    mut lookup: impl FnMut(&str) -> Option<String>,
-) -> String {
+/// Masks runtime or inline API keys if an error echoed them.
+fn redact_api_key_with(message: &str, path: &Path) -> String {
     let runtime = runtime_api_key_for(path);
     let mut redacted = message.to_string();
     if let Some(runtime) = runtime.as_deref() {
         redact_secret(&mut redacted, runtime);
     }
-    let text = std::fs::read_to_string(path).ok();
-    let inline_values = match text.as_deref() {
-        Some(text) => toml_config_strings(text, "api_key"),
-        None => Vec::new(),
-    };
-    for secret in &inline_values {
-        redact_secret(&mut redacted, secret);
-    }
-    if runtime.is_none()
-        && inline_values.is_empty()
-        && let Some(text) = text.as_deref()
-    {
-        for account in toml_config_strings(text, "keychain_account") {
-            if let Some(secret) = lookup(account.trim()) {
-                redact_secret(&mut redacted, &secret);
-            }
+    if let Ok(text) = std::fs::read_to_string(path) {
+        for secret in toml_config_strings(&text, "api_key") {
+            redact_secret(&mut redacted, &secret);
         }
     }
     redacted
@@ -426,39 +394,20 @@ fn redact_api_key_with(
 
 /// Masks the configured `api_key` if a TOML parser error echoed the offending file line.
 fn redact_api_key(message: &str, path: &Path) -> String {
-    redact_api_key_with(message, path, lookup_keychain_secret)
+    redact_api_key_with(message, path)
 }
 
-/// Validates a save request, resolving an empty `api_key` from a runtime override or Keychain.
-fn validate_for_save_with(
+/// Validates a save request, resolving an empty `api_key` from the runtime override or inline key.
+fn validate_for_save(
     config: &LlmConfig,
     path: &Path,
     runtime_api_key: Option<&str>,
-    lookup: impl FnOnce(&str) -> Option<String>,
 ) -> Result<(), LlmFfiResponse> {
     let mut resolved = config.clone();
-    if resolved.api_key.trim().is_empty() {
-        if let Some(runtime) = runtime_api_key.map(str::trim).filter(|key| !key.is_empty()) {
-            resolved.api_key = runtime.to_string();
-        } else if !resolved.keychain_account.trim().is_empty() {
-            let account = resolved.keychain_account.trim();
-            let Some(secret) = lookup(account) else {
-                return Err(LlmFfiResponse::failure(format!(
-                    "无法从 macOS Keychain 读取 API key（account: {account}）：请检查系统 \
-                     Keychain 授权及条目是否存在，或在 {} 中填写 api_key 作为回退",
-                    path.display()
-                )));
-            };
-            let secret = secret.trim();
-            if secret.is_empty() {
-                return Err(LlmFfiResponse::failure(format!(
-                    "macOS Keychain 中的 API key 为空（account: {account}）：请检查系统 Keychain \
-                     授权及条目，或在 {} 中填写 api_key 作为回退",
-                    path.display()
-                )));
-            }
-            resolved.api_key = secret.to_string();
-        }
+    if resolved.api_key.trim().is_empty()
+        && let Some(runtime) = runtime_api_key.map(str::trim).filter(|key| !key.is_empty())
+    {
+        resolved.api_key = runtime.to_string();
     }
     resolved
         .validate()
@@ -515,7 +464,7 @@ fn guarded_json(build: impl FnOnce() -> LlmFfiResponse) -> *mut c_char {
 /// Sets or clears an in-process runtime API key for the resolved `config_path`.
 ///
 /// A null or blank `api_key` clears the override for that path. `config_path` may be null to use
-/// the default `llm.toml` location. The runtime key overrides inline/Keychain keys in memory and
+/// the default `llm.toml` location. The runtime key overrides the inline key in memory and
 /// is never written to disk or logged. Thread-safe for the lifetime of the process.
 ///
 /// # Safety
@@ -624,12 +573,7 @@ pub unsafe extern "C" fn chime_llm_save_config_json(
         // SAFETY: Caller passes null or a valid C string.
         let path = unsafe { resolve_config_path(config_path) };
         let runtime_key = runtime_api_key_for(&path);
-        if let Err(response) = validate_for_save_with(
-            &config,
-            &path,
-            runtime_key.as_deref(),
-            lookup_keychain_secret,
-        ) {
+        if let Err(response) = validate_for_save(&config, &path, runtime_key.as_deref()) {
             return response;
         }
         if let Err(err) = config.save(&path) {
@@ -1550,7 +1494,6 @@ mod tests {
         assert_eq!(config["enabled"], false);
         assert_eq!(config["base_url"], "http://127.0.0.1:8117/v1");
         assert_eq!(config["api_key"], "");
-        assert_eq!(config["keychain_account"], "");
         assert_eq!(config["model"], "group/deepseek-flash-a100");
         let temperature = config["temperature"].as_f64().expect("temperature");
         assert!((temperature - 0.3).abs() < 1e-6);
@@ -1567,8 +1510,8 @@ mod tests {
     fn config_json_loads_valid_and_redacts_key_from_toml_error() {
         let (_dir, c_path) = temp_config(
             "enabled = true\nbase_url = \"http://127.0.0.1:8117/v1\"\napi_key = \
-             \"sk-secret-key\"\nkeychain_account = \"profile-uuid\"\nmodel = \
-             \"custom-model\"\ntemperature = 0.7\nmax_tokens = 1024\ntimeout_ms = 20000\n",
+             \"sk-secret-key\"\nmodel = \"custom-model\"\ntemperature = 0.7\nmax_tokens = \
+             1024\ntimeout_ms = 20000\n",
         );
         let value = call_json(unsafe { chime_llm_config_json(c_path.as_ptr()) });
         assert_eq!(value["ok"], true);
@@ -1576,7 +1519,6 @@ mod tests {
         assert!(value["error"].is_null());
         assert_eq!(value["config"]["enabled"], true);
         assert_eq!(value["config"]["api_key"], "sk-secret-key");
-        assert_eq!(value["config"]["keychain_account"], "profile-uuid");
         assert_eq!(value["config"]["model"], "custom-model");
         assert_eq!(value["config"]["max_tokens"], 1024);
         assert_eq!(value["config"]["timeout_ms"], 20000);
@@ -1614,7 +1556,7 @@ mod tests {
         let path = dir.path().join("nested/deep/llm.toml");
         let c_path = CString::new(path.to_string_lossy().into_owned()).expect("c path");
         let config_json = CString::new(
-            r#"{"enabled":true,"base_url":"http://127.0.0.1:8117/v1","api_key":"sk-saved-key","keychain_account":"profile-uuid","model":"saved-model","temperature":0.3,"max_tokens":512,"timeout_ms":15000,"streaming":false,"action_hotkey":"control_return","auto_pinyin":false,"auto_pinyin_delay_ms":750,"auto_pinyin_min_chars":9}"#,
+            r#"{"enabled":true,"base_url":"http://127.0.0.1:8117/v1","api_key":"sk-saved-key","model":"saved-model","temperature":0.3,"max_tokens":512,"timeout_ms":15000,"streaming":false,"action_hotkey":"control_return","auto_pinyin":false,"auto_pinyin_delay_ms":750,"auto_pinyin_min_chars":9}"#,
         )
         .expect("json");
         let value =
@@ -1631,7 +1573,6 @@ mod tests {
         let loaded = call_json(unsafe { chime_llm_config_json(c_path.as_ptr()) });
         assert_eq!(loaded["ok"], true);
         assert_eq!(loaded["config"]["api_key"], "sk-saved-key");
-        assert_eq!(loaded["config"]["keychain_account"], "profile-uuid");
         assert_eq!(loaded["config"]["model"], "saved-model");
         assert_eq!(loaded["config"]["streaming"], false);
         assert_eq!(loaded["config"]["action_hotkey"], "control_return");
@@ -1700,32 +1641,20 @@ mod tests {
     }
 
     #[test]
-    fn redact_api_key_covers_runtime_inline_keychain_and_duplicates() {
+    fn redact_api_key_covers_runtime_inline_and_duplicates() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("keychain.toml");
-        std::fs::write(
-            &path,
-            "api_key = \"\"\nkeychain_account = \"profile-uuid\"\n",
-        )
-        .expect("write");
-        let redacted = redact_api_key_with("error sk-keychain-secret end", &path, |account| {
-            assert_eq!(account, "profile-uuid");
-            Some(" sk-keychain-secret\n".to_string())
-        });
-        assert_eq!(redacted, "error *** end");
-        let untouched = redact_api_key_with("error without secret", &path, |_| None);
+        let path = dir.path().join("empty.toml");
+        std::fs::write(&path, "api_key = \"\"\n").expect("write");
+        let untouched = redact_api_key_with("error without secret", &path);
         assert_eq!(untouched, "error without secret");
 
         let inline = dir.path().join("inline.toml");
         std::fs::write(
             &inline,
-            "api_key = \"sk-inline-one\"\napi_key = \"sk-inline-two\"\nkeychain_account = \
-             \"profile-uuid\"\n",
+            "api_key = \"sk-inline-one\"\napi_key = \"sk-inline-two\"\n",
         )
         .expect("write");
-        let redacted = redact_api_key_with("a sk-inline-one b sk-inline-two", &inline, |_| {
-            panic!("inline api_key must skip keychain lookup")
-        });
+        let redacted = redact_api_key_with("a sk-inline-one b sk-inline-two", &inline);
         assert_eq!(redacted, "a *** b ***");
 
         let inline_c = CString::new(inline.to_string_lossy().into_owned()).expect("c path");
@@ -1734,85 +1663,49 @@ mod tests {
         let redacted = redact_api_key_with(
             "a sk-runtime-redact b sk-inline-one c sk-inline-two",
             &inline,
-            |_| panic!("runtime key must skip keychain lookup"),
         );
         assert_eq!(redacted, "a *** b *** c ***");
         unsafe { chime_llm_set_runtime_api_key(std::ptr::null(), inline_c.as_ptr()) };
-
-        let keychain_multi = dir.path().join("keychain_multi.toml");
-        std::fs::write(
-            &keychain_multi,
-            "api_key = \"\"\nkeychain_account = \"acct-one\"\nkeychain_account = \"acct-two\"\n",
-        )
-        .expect("write");
-        let redacted = redact_api_key_with(
-            "a sk-keychain-one b sk-keychain-two",
-            &keychain_multi,
-            |account| match account {
-                "acct-one" => Some("sk-keychain-one".to_string()),
-                "acct-two" => Some("sk-keychain-two".to_string()),
-                _ => None,
-            },
-        );
-        assert_eq!(redacted, "a *** b ***");
     }
 
     #[test]
-    fn friendly_error_for_keychain_api_key_mentions_service_and_fallback() {
+    fn friendly_error_for_missing_api_key_mentions_inline_path() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("llm.toml");
-        let err = LlmError::Config(format!(
-            "api_key is empty; macOS Keychain lookup failed for service {KEYCHAIN_SERVICE} \
-             account profile-uuid; set api_key in llm.toml or check Keychain access"
-        ));
+        let err = LlmError::Config("api_key is empty; set it in llm.toml".to_string());
         let message = friendly_error(&err, &path);
-        assert!(message.contains("Keychain"));
-        assert!(message.contains("授权"));
-        assert!(message.contains(KEYCHAIN_SERVICE));
+        assert!(message.contains("尚未配置 API key"));
         assert!(message.contains("llm.toml"));
         assert!(message.contains("api_key"));
+        assert!(!message.contains("Keychain"));
     }
 
     #[test]
-    fn save_keychain_account_validates_resolved_clone_and_preserves_empty_key() {
+    fn save_validation_uses_inline_or_runtime_key_only() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("llm.toml");
         let config = LlmConfig {
             enabled: true,
             base_url: "http://127.0.0.1:8117/v1".to_string(),
             api_key: String::new(),
-            keychain_account: "profile-uuid".to_string(),
             ..LlmConfig::default()
         };
-        validate_for_save_with(&config, &path, None, |account| {
-            assert_eq!(account, "profile-uuid");
-            Some("sk-keychain-secret".to_string())
-        })
-        .expect("resolved clone should validate");
-        config.save(&path).expect("save");
-        let raw = std::fs::read_to_string(&path).expect("read");
-        assert!(raw.contains("api_key = \"\""));
-        assert!(raw.contains("keychain_account = \"profile-uuid\""));
-        assert!(!raw.contains("sk-keychain-secret"));
-
-        let missing = validate_for_save_with(&config, &path, None, |_| None)
-            .expect_err("missing keychain lookup");
+        validate_for_save(&config, &path, Some("sk-runtime-secret"))
+            .expect("runtime override should validate");
+        let missing = validate_for_save(&config, &path, None).expect_err("missing key");
         assert!(!missing.ok);
-        assert_eq!(missing.text, "");
         let error = missing.error.as_deref().expect("error");
-        assert!(error.contains("Keychain"));
-        assert!(error.contains("llm.toml") || error.contains(&path.display().to_string()));
-        assert!(!error.contains("sk-keychain-secret"));
+        assert!(error.contains("API key"));
+        assert!(!error.contains("Keychain"));
 
         let invalid_path = dir.path().join("missing.toml");
         let invalid = LlmConfig {
             base_url: "not-a-url".to_string(),
+            api_key: "sk-hidden".to_string(),
             ..config.clone()
         };
-        let response = validate_for_save_with(&invalid, &invalid_path, None, |_| {
-            Some("sk-hidden".to_string())
-        })
-        .expect_err("invalid base_url");
+        let response =
+            validate_for_save(&invalid, &invalid_path, None).expect_err("invalid base_url");
         let error = response.error.as_deref().expect("error");
         assert!(error.contains("base_url"));
         assert!(!error.contains("sk-hidden"));
@@ -1821,10 +1714,7 @@ mod tests {
             api_key: "sk-inline".to_string(),
             ..config.clone()
         };
-        validate_for_save_with(&inline, &invalid_path, None, |_| {
-            panic!("lookup must not run for inline api_key")
-        })
-        .expect("inline key validates");
+        validate_for_save(&inline, &invalid_path, None).expect("inline key validates");
     }
 
     #[test]
@@ -1836,14 +1726,12 @@ mod tests {
         let c_path_b = CString::new(path_b.to_string_lossy().into_owned()).expect("c path");
         std::fs::write(
             &path_a,
-            "enabled = true\nbase_url = \"http://127.0.0.1:8117/v1\"\napi_key = \
-             \"sk-inline-a\"\nkeychain_account = \"missing-a\"\n",
+            "enabled = true\nbase_url = \"http://127.0.0.1:8117/v1\"\napi_key = \"sk-inline-a\"\n",
         )
         .expect("write a");
         std::fs::write(
             &path_b,
-            "enabled = true\nbase_url = \"http://127.0.0.1:8117/v1\"\napi_key = \
-             \"sk-inline-b\"\nkeychain_account = \"missing-b\"\n",
+            "enabled = true\nbase_url = \"http://127.0.0.1:8117/v1\"\napi_key = \"sk-inline-b\"\n",
         )
         .expect("write b");
         let runtime_a = CString::new("  sk-runtime-secret  ").expect("runtime");
@@ -1868,8 +1756,7 @@ mod tests {
         let c_path_c = CString::new(path_c.to_string_lossy().into_owned()).expect("c path");
         std::fs::write(
             &path_c,
-            "enabled = true\nbase_url = \"http://127.0.0.1:8117/v1\"\napi_key = \
-             \"\"\nkeychain_account = \"definitely-missing-runtime-account\"\n",
+            "enabled = true\nbase_url = \"http://127.0.0.1:8117/v1\"\napi_key = \"\"\n",
         )
         .expect("write c");
         let runtime_c = CString::new("sk-runtime-empty").expect("runtime");
@@ -1877,10 +1764,6 @@ mod tests {
         let value_c = call_json(unsafe { chime_llm_config_json(c_path_c.as_ptr()) });
         assert_eq!(value_c["ok"], true);
         assert_eq!(value_c["config"]["api_key"], "sk-runtime-empty");
-        assert_eq!(
-            value_c["config"]["keychain_account"],
-            "definitely-missing-runtime-account"
-        );
         unsafe { chime_llm_set_runtime_api_key(std::ptr::null(), c_path_c.as_ptr()) };
     }
 
@@ -1893,10 +1776,7 @@ mod tests {
             mock_chat_server(r#"{"choices":[{"message":{"content":"运行结果"}}]}"#);
         std::fs::write(
             &path,
-            format!(
-                "enabled = true\nbase_url = \"{base_url}\"\napi_key = \"\"\nkeychain_account = \
-                 \"definitely-missing-apply-account\"\n"
-            ),
+            format!("enabled = true\nbase_url = \"{base_url}\"\napi_key = \"\"\n"),
         )
         .expect("write");
         let runtime = CString::new("sk-runtime-apply").expect("runtime");
@@ -1925,7 +1805,7 @@ mod tests {
         let save_path = dir.path().join("save.toml");
         let c_save_path = CString::new(save_path.to_string_lossy().into_owned()).expect("c path");
         let config_json = CString::new(
-            r#"{"enabled":true,"base_url":"http://127.0.0.1:8117/v1","api_key":"","keychain_account":"definitely-missing-save-account","model":"m","temperature":0.3,"max_tokens":512,"timeout_ms":15000}"#,
+            r#"{"enabled":true,"base_url":"http://127.0.0.1:8117/v1","api_key":"","model":"m","temperature":0.3,"max_tokens":512,"timeout_ms":15000}"#,
         )
         .expect("json");
         let save_runtime = CString::new("sk-runtime-save").expect("runtime");
@@ -1939,26 +1819,17 @@ mod tests {
         assert_eq!(saved["text"], "saved");
         let raw = std::fs::read_to_string(&save_path).expect("read");
         assert!(raw.contains("api_key = \"\""));
-        assert!(raw.contains("keychain_account = \"definitely-missing-save-account\""));
         assert!(!raw.contains("sk-runtime-save"));
         unsafe {
             chime_llm_set_runtime_api_key(std::ptr::null(), c_save_path.as_ptr());
         }
 
         let redact_path = dir.path().join("redact.toml");
-        std::fs::write(
-            &redact_path,
-            "api_key = \"sk-inline-secret\"\nkeychain_account = \"redact-account\"\n",
-        )
-        .expect("write redact");
+        std::fs::write(&redact_path, "api_key = \"sk-inline-secret\"\n").expect("write redact");
         let c_redact = CString::new(redact_path.to_string_lossy().into_owned()).expect("c path");
         let redact_runtime = CString::new("sk-runtime-redact").expect("runtime");
         unsafe { chime_llm_set_runtime_api_key(redact_runtime.as_ptr(), c_redact.as_ptr()) };
-        let redacted = redact_api_key_with(
-            "a sk-runtime-redact b sk-inline-secret",
-            &redact_path,
-            |_| panic!("runtime key must skip keychain lookup"),
-        );
+        let redacted = redact_api_key_with("a sk-runtime-redact b sk-inline-secret", &redact_path);
         assert_eq!(redacted, "a *** b ***");
         unsafe { chime_llm_set_runtime_api_key(std::ptr::null(), c_redact.as_ptr()) };
     }
